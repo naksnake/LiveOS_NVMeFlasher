@@ -1,0 +1,230 @@
+# NVMe Flash Remaster
+
+Take an **official Ubuntu live ISO** (Server or Desktop), add a flasher tool plus your `rootfs` and `vmlinuz`, and write a new bootable ISO. After boot, the operator picks the target NVMe disks and the image, and the tool flashes them.
+
+- **Server ISO:** a full-screen text menu on VGA/KVM and on the serial/SOL console. Intended for headless machines managed through a BMC (GB300, VR200, B300 class servers).
+- **Desktop ISO:** a browser UI that opens automatically, plus the same text menu as a GRUB entry.
+- x86_64 and arm64 use the same scripts.
+- The flashing itself is done by your `nvme_rootfs.py`, unchanged. The UI only builds its command line and shows progress.
+- No live-build, debootstrap, Docker or qemu is needed. The official squashfs files, kernel and initrd are not modified.
+
+> **Test status:** everything here was tested against simulated ISOs, disks, firmware and a simulated signed mirror, plus the real Ubuntu 24.04 package archive for the tool download. It has not been run on a real Ubuntu 26.04 ISO or on GB300 / VR200 / B300 hardware. Boot the first ISO in a UEFI virtual machine before using real hardware, and read [Known limitations](#known-limitations-and-what-to-verify-first).
+
+## Contents
+
+| Path | Purpose |
+| --- | --- |
+| `make_iso.sh` | One command: download (or use) the official ISO, verify it, add missing tools, pack it |
+| `remaster_iso.sh` | Only the packing step; works on any ISO you already have |
+| `bundle_tools.sh` | Downloads the .deb files the live ISO lacks (`grub-install`, GRUB modules, ...) |
+| `tools/flash_ui.py` | Full-screen text UI (Server default) |
+| `tools/flash_tui.py` | Plain numbered menu (fallback) and the unattended mode |
+| `tools/nvme_flash_web.py` | Browser UI (Desktop ISO) |
+| `tools/nvme_boot.py` | "Boot from this NVMe" (UEFI `BootNext` + forced reboot) |
+| `tools/nvme_rootfs.py` | Your flashing backend, unchanged |
+| `tools/demo_tui.py` | Try the text UI with pretend disks |
+| `tools/patch_grubcfg.py` | Edits the ISO's `grub.cfg` |
+| `overlay/` | Files added to the ISO: systemd units, launcher, autostart entries |
+| `payload/` | Put your rootfs and kernel here |
+
+## Quick start: download and pack in one command
+
+```bash
+sudo apt install curl xorriso squashfs-tools python3 initramfs-tools-core gpgv ubuntu-keyring
+
+cp ubuntu_rootfs.cpio.gz vmlinuz payload/      # or payload/x86_64/ and payload/arm64/ to keep them apart
+./make_iso.sh --arch all --payload ./payload   # one ISO per architecture
+```
+
+The results are written to `out/nvme-flash-<arch>-<original ISO name>.iso`. The script:
+
+1. Finds the newest Ubuntu Server live ISO of the series (`--release 26.04` by default; 26.04.1, 26.04.2 and later are picked automatically). x86_64 comes from `releases.ubuntu.com`, arm64 from `cdimage.ubuntu.com`.
+2. Verifies the `SHA256SUMS.gpg` signature with `ubuntu-keyring`, downloads the ISO and checks its SHA256. ISOs are kept in `iso-cache/`, so nothing is downloaded twice and an interrupted download resumes.
+3. Fetches the tools the ISO lacks (see below).
+4. Calls `remaster_iso.sh` to add the flasher and your payload.
+
+Write the result to a USB stick (or attach it as BMC virtual media):
+
+```bash
+sudo dd if=out/nvme-flash-x86_64-<name>.iso of=/dev/sdX bs=4M status=progress conv=fsync
+```
+
+### Options of `make_iso.sh`
+
+| Option | Effect |
+| --- | --- |
+| `-a, --arch ARCH` | `x86_64`, `arm64` or `all` (default `all`; with `--iso` and no `--arch`, only the architectures of the given ISOs) |
+| `-r, --release SERIES` | Ubuntu series, default `26.04`; the newest point release is chosen |
+| `-k, --kind KIND` | `server` (text menu, default) or `desktop` (browser UI) |
+| `--variant V` | arm64 server only: `standard` (default) or `largemem` |
+| `-p, --payload DIR` | Folder copied to `/payload`. If `DIR/x86_64/` or `DIR/arm64/` exists, each ISO gets only its own |
+| `--rootfs FILE`, `--kernel FILE` | Add single files instead of a folder (repeatable) |
+| `--iso [ARCH=]FILE` | Use an ISO you already have, no download (repeatable) |
+| `--no-download` | Never download; an architecture without `--iso` is an error |
+| `--sha256 HEX` | Check a single local `--iso` against this SHA256 |
+| `--url URL` | Use this ISO URL (single `--arch`) |
+| `--list` | Show what would be downloaded or used, then exit |
+| `-c, --cache DIR` | Where ISOs and downloaded tools are kept (default `./iso-cache`) |
+| `-o, --out-dir DIR` | Where the results go (default `./out`) |
+| `--keyring FILE` | Keyring for the `SHA256SUMS` signature (default Ubuntu's) |
+| `--skip-gpg` | Skip the signature check; the SHA256 is still compared (over HTTPS) |
+| `--no-bundle` | Do not fetch the tools the ISO lacks |
+| `--extra-debs DIR` | Your own .deb files to unpack into the added layer |
+| `--console "ARGS"` | Serial console arguments of the text-mode GRUB entry |
+| `--default-cmdline "ARGS"` | Default extra kernel arguments offered in the flasher |
+
+Mirrors can be changed with the environment variables `UBUNTU_RELEASES_URL` (default `https://releases.ubuntu.com`) and `UBUNTU_CDIMAGE_URL` (default `https://cdimage.ubuntu.com`).
+
+## Already have an ISO: skip the download
+
+Pass your own ISO with `--iso` and the script uses it as is, with no network access for the ISO. Your ISO is never copied or modified.
+
+```bash
+# One ISO: the architecture is detected from the ISO
+./make_iso.sh --iso ~/Downloads/ubuntu-26.04.1-live-server-amd64.iso --payload ./payload
+
+# Both architectures from ISOs you already have (--no-download guarantees no network use)
+./make_iso.sh --no-download --payload ./payload \
+    --iso ubuntu-26.04.1-live-server-amd64.iso --iso ubuntu-26.04-live-server-arm64.iso
+
+# Name the architecture when detection fails; a missing architecture is downloaded
+./make_iso.sh --arch all --iso x86_64=my-custom.iso --payload ./payload
+```
+
+- **Architecture detection:** the script looks for `bootaa64.efi` or `bootx64.efi` under `/EFI/boot/` in the ISO, then falls back to the file name. If it still cannot tell, it asks for `x86_64=FILE` or `arm64=FILE`.
+- **Checksum:** if a `SHA256SUMS` file in the same folder lists the ISO, it is compared automatically. You can also pass `--sha256 HEX`. With neither, the SHA256 is printed for you to check yourself.
+- A wrong checksum, two ISOs for one architecture, or an architecture that contradicts the ISO stops the build.
+
+## Tools the official ISO lacks
+
+The official Server ISO ships without `grub-install` and the GRUB modules that the flashing backend needs. Without them the flasher stops with `missing tools: grub-install`. By default `make_iso.sh` fixes this:
+
+1. It reads the ISO's own package list (`/var/lib/dpkg/status` from its squashfs layers).
+2. It asks apt which packages are missing and downloads only those .deb files, for example `grub2-common`, `grub-efi-<arch>-bin`, `efibootmgr`, `parted`, `dosfstools`, `gdisk` and their dependencies. They are kept in `iso-cache/tools-<arch>-<iso name>/`.
+3. It unpacks them into the added layer, so the flasher also works on machines without network.
+
+Details:
+
+- Packages already in the image are not upgraded (`apt --no-upgrade`). The build stops if core packages such as libc6 or systemd would be replaced, which happens when the ISO is much older than the package archive. Use `bundle_tools.sh --force` only if you accept that.
+- Files that the .deb packages place in `/bin`, `/sbin` or `/lib` are moved under `/usr`. Ubuntu is merged-usr, and a real directory with those names in the layer would replace the symlink and hide the system.
+- `--no-bundle` skips the step. With `--no-download` nothing is fetched, so run `./bundle_tools.sh --iso FILE --out DIR` beforehand and pass `--extra-debs DIR`.
+- `./bundle_tools.sh --iso FILE --out DIR --dry-run` only lists what it would download.
+- Fallback: if a tool is still missing at run time, the flasher shows a red warning on the first screen. Press `i` to install the missing packages with apt (network needed). A real flash is refused while a tool is missing.
+
+`bundle_tools.sh` options: `--iso`, `--out`, `--arch`, `--suite` (Ubuntu codename, read from the ISO by default), `--packages`, `--archive`, `--ports`, `--keyring`, `--dry-run`, `--force`. arm64 packages come from `ports.ubuntu.com`.
+
+## Remaster an ISO directly
+
+`remaster_iso.sh` does only the packing step and runs without root. Use `--inspect` first to see how the ISO is laid out; it writes nothing.
+
+```bash
+sudo apt install xorriso squashfs-tools python3 initramfs-tools-core   # unmkinitramfs is needed for Server ISOs
+
+./remaster_iso.sh --iso ubuntu-26.04-live-server-arm64.iso --inspect
+
+./remaster_iso.sh --iso ubuntu-26.04-live-server-arm64.iso --out nvme-flash.iso \
+                  --rootfs ubuntu_rootfs.cpio.gz --kernel vmlinuz
+# or a whole folder (sub-folders allowed, so several variants can sit side by side)
+./remaster_iso.sh --iso ... --out ... --payload ./payload
+```
+
+Options: `--rootfs` and `--kernel` (repeatable), `--payload DIR`, `--extra-debs DIR`, `--console "ARGS"`, `--default-cmdline "ARGS"`, `--inspect`, and `--print-leaf` (prints only the name of the top layer). At the end the script compares the boot entries and partition layout of the new ISO with the original and prints OK or a warning for each.
+
+## Which ISO to choose
+
+| ISO | Interface | Use it for |
+| --- | --- | --- |
+| Ubuntu Server live | Full-screen text menu on VGA/KVM and serial/SOL | Headless servers managed through a BMC |
+| Ubuntu Desktop live | Browser UI opens automatically after the desktop starts; the GRUB menu also has the text mode | Machines with a display, keyboard and mouse |
+
+The script detects the type itself: a Desktop ISO keeps its layer information in `grub.cfg`, a Server ISO keeps it in the initrd (`default-layer.conf`). For both, a new first GRUB entry named `NVMe Flash (text console - serial / KVM)` is added and selected by default.
+
+For arm64, Canonical also publishes a `+largemem` server ISO (select it with `--variant largemem`; `--list` shows the exact file names). Whether GB300 and VR200 need the standard or the largemem image depends on your kernel and platform requirements; this has not been verified.
+
+## The full-screen text UI
+
+The Server ISO boots straight into a full-screen menu that lists the NVMe disks, lets you tick one or more with the space bar, then walks through rootfs, kernel and options. It runs on every active console at once (VGA/KVM and serial/SOL), needs at least 80x24, and uses ASCII only because the Linux console cannot show Chinese.
+
+| Step | What happens |
+| --- | --- |
+| 1 Disks | NVMe disks are listed automatically with model, serial number and what is on them today. `SPACE` ticks a disk (several allowed), `*` ticks all, `a` toggles between NVMe-only and all disks, `r` refreshes, `i` installs missing tools, `p` opens the boot/power menu. The boot medium cannot be ticked. |
+| 2 Rootfs | Lists the `*.cpio.gz` and `*.tar.gz` files found under `/payload`. |
+| 3 Kernel | The vmlinuz in the same folder as the rootfs is pre-selected. A kernel for the other architecture is refused. |
+| 4 Options | Mode (RAM boot or Disk install, chosen from the file type), boot entry name, serial console, extra kernel arguments (a default is filled in and editable) and ESP size. The final kernel command line is previewed. |
+| 5 Review | Shows the disks that will be erased. For one disk, type its name; for several, type `ERASE <count>`. Typing `d` runs a dry run that writes nothing. |
+| After flashing | Boot from a chosen NVMe now (forced reboot), Reboot, Shut down, flash another batch, or open a shell. |
+
+Keys: `UP`/`DOWN` (or `j`/`k`) move, `SPACE` ticks, `ENTER` goes on or edits a field, `ESC` goes back one step. Several disks are flashed one after another; if one fails its error is shown and the rest continue.
+
+### Default kernel arguments
+
+The Options step starts with the arguments from `payload/<rootfs folder>/cmdline.txt`, or `payload/cmdline.txt` when that does not exist. You can also set them while packing with `--default-cmdline "loglevel=4 pci=realloc"`. The operator can edit them at flash time.
+
+The backend always adds its own part, shown in the preview and not removable so the result still boots: for RAM mode `rw init_on_alloc=0 rdinit=/init`, and `console=tty1 console=<serial port>`. The serial port defaults to `ttyS0,115200` on x86_64 and `ttyAMA0,115200` on arm64; change it in the Serial console field.
+
+### Boot from a chosen NVMe (forced reboot)
+
+Choose "Boot from an NVMe disk now (forced reboot)" and then a disk. There is no further question:
+
+1. The tool finds the disk's EFI system partition and GRUB loader.
+2. If the firmware has no boot entry for it, it creates one with `efibootmgr -c` and restores the original BootOrder, so the permanent order is unchanged.
+3. It sets `BootNext`, shows a 3-second countdown (`ESC` cancels) and force-reboots with `systemctl --force reboot`, falling back to `reboot -f` and SysRq.
+
+Only the next boot is affected. This works in UEFI mode only.
+
+If the EFI partition cannot be found, the machine is not rebooted and the screen says why: the device does not exist, the disk has no partitions (never flashed, or the kernel has not re-read its partition table), or it lists the partitions it found and none is FAT. The partition is looked up with `lsblk` first (stdout only, so warnings on stderr cannot break the parsing) and then by probing each partition with `blkid -p`.
+
+### Unattended mode (off by default)
+
+Unattended flashing starts only when you add kernel arguments on the GRUB line, for example by pressing `e` on the entry. Nothing is flashed automatically otherwise.
+
+```
+nvmeflash.auto=1 nvmeflash.device=/dev/nvme0n1       # or auto: only when exactly one non-boot NVMe exists
+nvmeflash.rootfs=ubuntu_rootfs.cpio.gz nvmeflash.kernel=vmlinuz nvmeflash.mode=ram
+nvmeflash.delay=10 nvmeflash.after=menu|reboot|poweroff
+```
+
+During the countdown `Ctrl+C` cancels. If any condition is not met (device missing, rootfs not found or ambiguous, kernel of the wrong architecture, more than one candidate disk with `auto`), the tool falls back to the menu and does not guess.
+
+### Try it first with pretend disks
+
+`tools/demo_tui.py` runs the real text UI against pretend hardware, so you can learn the screens without touching any disk.
+
+```bash
+python3 tools/demo_tui.py                  # full-screen UI
+python3 tools/demo_tui.py --ui plain       # the older numbered menu
+python3 tools/demo_tui.py --missing-tool   # shows the missing-tool warning and the 'i' key
+python3 tools/demo_tui.py --boot-fails     # shows the "cannot boot from this disk" screen
+```
+
+The pretend machine has four NVMe drives, one boot USB stick that cannot be selected, and a payload with two rootfs variants. The drive `nvme3n1` always fails on purpose so you can see how an error is reported. Reboot, Shut down and the forced reboot do nothing in the demo. If the terminal does not support curses, or is smaller than 80x24, the UI shows a notice or falls back to the numbered menu.
+
+## How it works
+
+The official image is left intact and a small extra layer is stacked on top of it.
+
+1. The official squashfs files, kernel and initrd are not unpacked or changed, so the signed shim, GRUB and kernel stay as they are. A small squashfs `/casper/<original top layer>.nvmeflash.squashfs` is added, and `layerfs-path=` in the boot arguments points at it.
+2. Text mode: the new first GRUB entry adds `systemd.unit=nvme-flash.target`. The machine then starts only the basic system, opens one flasher menu on every console listed in `/proc/consoles` (tty0, ttyS0, ttyAMA0 and so on), and never reaches the installer.
+3. Desktop mode: `nvme-flash-web.service` (listening on 127.0.0.1:8765 only) starts a browser UI that opens automatically after login.
+4. Your files sit in `/payload` on the ISO and are listed automatically. A USB partition labelled `PAYLOAD` is mounted and scanned as well.
+5. `nvme_rootfs.py` does the real flashing. The original BIOS/UEFI boot entries and the appended EFI partition are kept, and the script compares them at the end.
+
+The tool refuses a vmlinuz whose architecture differs from the running live system, for example an arm64 kernel on an x86_64 live OS.
+
+## Known limitations and what to verify first
+
+### Assumptions not yet checked on a real Ubuntu ISO
+
+- **Server ISO layer chain:** the chain is read from `conf/conf.d/default-layer.conf` inside `casper/initrd`, and the new layer is selected with the `layerfs-path=` boot argument. Whether casper lets this argument override the initrd default must be confirmed on a real image.
+- **Text mode target:** `systemd.unit=nvme-flash.target` must replace the default target in the casper live environment and keep the installer from starting.
+- **Tools inside the live image:** `parted`, `mkfs.vfat`, `mkfs.ext4`, `grub-install`, `blkid`, `wipefs`, `lsblk`, python3, the GRUB modules in `/usr/lib/grub/<arch>-efi` and, for the boot-from-NVMe feature, `efibootmgr` are required. `make_iso.sh` bundles the missing ones by default. This was checked against the real Ubuntu 24.04 archive for x86_64; the arm64 path through `ports.ubuntu.com` has not been run.
+- **Boot from NVMe:** tested with simulated firmware only. Some server firmware (especially on BMC platforms) may ignore `BootNext`.
+- **Signature key:** if the 26.04 signing key is newer than your `ubuntu-keyring`, the signature check fails. Update the package, or use `--skip-gpg` only if you accept the SHA256 check alone.
+- **Platforms:** nothing has been run on GB300, VR200 or B300 hardware, including serial port names and BMC virtual media. If your serial port differs from the defaults, pass `--console "..."`.
+
+### Other limits
+
+- **Secure Boot:** the official ISO can boot with Secure Boot on, because the kernel, initrd and shim are untouched. The GRUB that the backend installs on the NVMe is unsigned, so Secure Boot must be off on the target machine.
+- **Large files:** a single file of 4 GiB or more is stored with ISO-9660 level 3. If some firmware cannot read it, put the payload on a second USB partition labelled `PAYLOAD`; the flasher mounts and scans it.
+- **Console language:** the text UI is English and ASCII only.
+- **Browser UI language:** the Desktop browser UI and some messages in `tools/nvme_flash_core.py` are still written in Chinese. The Server text UI is not affected.

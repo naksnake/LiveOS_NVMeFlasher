@@ -1,0 +1,965 @@
+#!/usr/bin/env python3
+"""
+nvme_rootfs.py - flash a cloned Ubuntu rootfs onto an NVMe and make it boot.
+
+Python port of script/Shell_Script_DB/nvme_rootfs.sh, written for an
+UNATTENDED flash flow: every parameter has a fixed value in the CONFIG block
+below, so the script can run with no arguments at all. Any CONFIG value can
+still be overridden on the command line when needed.
+
+Input : ubuntu_rootfs.cpio.gz  or  rootfs.tar.gz  (+ vmlinuz for ram mode)
+        as produced by clone_server_rootfs.sh / clone_desktop_rootfs.sh
+Output: a UEFI-bootable NVMe that uses the full disk capacity
+
+  MODE "disk" (default) - PERSISTENT INSTALL, behaves like a normal OS disk
+      GPT: p1 EFI System Partition FAT32 (ESP_SIZE, default 1GiB)
+           p2 root ext4 (rest of the disk)
+      rootfs extracted onto p2, /etc/fstab written with real UUIDs, GRUB on
+      p1 (removable path + named NVRAM entry), grub.cfg with root=PARTUUID,
+      then the target's own grub-install / update-initramfs / update-grub
+      are run in a chroot so the disk ends up like a stock Ubuntu install.
+      Files written on the running system persist across reboots.
+
+  MODE "ram" - RAM boot from the NVMe (usb_rootfs.sh layout)
+      GPT: p1 ESP FAT32 (ESP_SIZE, default 8GiB) holding vmlinuz + cpio.gz
+           p2 data ext4 (rest of the disk)
+      GRUB loads the cpio.gz as initramfs (rdinit=/init); changes are lost
+      on reboot, the data partition is free for persistent storage.
+
+Safety (the script NEVER prompts, so these are the only guards):
+  - target must be a whole disk (never a partition)
+  - refuses if /, /usr, /boot or /boot/efi of the running system, or the
+    archive / kernel / initrd being flashed, live on the target disk
+    (LVM / LUKS / md stacks are walked up to the physical disk)
+  - releases mounts, swap, LVM, dm-crypt and md holders before wiping;
+    if the disk is still busy afterwards it exits with a list of holders
+  - DRY_RUN=True prints every step without touching anything
+
+Exit code 0 = flashed and bootable. Anything else = nothing usable; read
+the last ERROR line.
+
+Usage:
+  sudo ./nvme_rootfs.py                        # everything from CONFIG
+  sudo ./nvme_rootfs.py --dry-run              # preview with CONFIG values
+  sudo ./nvme_rootfs.py --device /dev/nvme1n1 --rootfs /srv/rootfs.tar.gz
+  sudo ./nvme_rootfs.py --mode ram --kernel /srv/vmlinuz --rootfs /srv/ubuntu_rootfs.cpio.gz
+"""
+
+import argparse
+import glob
+import gzip
+import os
+import platform
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+# =============================================================================
+# CONFIG - fixed parameters for the unattended flow. Edit here.
+# Every key can be overridden by the command line option of the same name.
+# =============================================================================
+CONFIG = {
+    # Whole target disk. NEVER a partition.
+    "DEVICE": "/dev/nvme0n1",
+
+    # GRUB menu label and EFI bootloader id (letters, digits, '-', '_').
+    "BOOT_NAME": "ubuntu",
+
+    # "auto" (default), "x86_64" or "arm64".
+    # auto = read the architecture from the kernel image (vmlinuz next to the
+    # archive, or /boot/vmlinuz-* inside the archive after extraction); falls
+    # back to this host's architecture. An explicit value is cross-checked
+    # against the kernel and the run stops on a mismatch.
+    "ARCH": "auto",
+
+    # "disk" = persistent normal OS disk (default), "ram" = RAM boot from ESP
+    "MODE": "disk",
+
+    # ESP size; None -> 1GiB for disk mode, 8GiB for ram mode
+    "ESP_SIZE": None,
+
+    # Directory searched for the input files when the paths below are None.
+    # Search order inside it: <SEARCH_DIR>/<BOOT_NAME>/ then <SEARCH_DIR>/.
+    "SEARCH_DIR": "/root",
+
+    # Explicit input files (None = auto-detect in SEARCH_DIR).
+    #   disk mode: *.tar.gz preferred, *.cpio.gz accepted
+    #   ram  mode: *.cpio.gz required
+    "ROOTFS": None,          # e.g. "/root/ubuntu_rootfs.cpio.gz"
+    "KERNEL": None,          # e.g. "/root/vmlinuz"  (required in ram mode)
+    "INITRD": None,          # e.g. "/root/initrd.img" (disk-mode fallback only)
+
+    # Kernel serial console: "auto" (ttyS0 on x86_64 / ttyAMA0 on arm64),
+    # "none", or "PORT,BAUD" such as "ttyS1,115200"
+    "SERIAL": "auto",
+
+    # Extra kernel command line arguments
+    "EXTRA_CMDLINE": "",
+
+    # True = print every step, write nothing
+    "DRY_RUN": False,
+
+    # Seconds to wait for partition device nodes after partitioning
+    "PART_TIMEOUT": 15,
+}
+
+ESP_MNT = "/mnt/nvme-esp"
+ROOT_MNT = "/mnt/nvme-root"
+
+# =============================================================================
+# Small helpers
+# =============================================================================
+class Fatal(Exception):
+    """Abort the run with a message; mapped to exit code 1 in main()."""
+
+
+def log(msg):
+    print("==> " + msg, flush=True)
+
+
+def info(msg):
+    print("  " + msg, flush=True)
+
+
+def die(msg):
+    raise Fatal(msg)
+
+
+def which(tool):
+    return shutil.which(tool) is not None
+
+
+def sh(cmd, check=True, capture=False, quiet=False, dry=False, env=None, cwd=None):
+    """Run a command list. Never inherits stdin. Returns CompletedProcess."""
+    if dry:
+        info("[dry-run] " + " ".join(shlex.quote(c) for c in cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    kwargs = dict(stdin=subprocess.DEVNULL, env=env, cwd=cwd, text=True)
+    if capture:
+        kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    elif quiet:
+        kwargs.update(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    cp = subprocess.run(cmd, **kwargs)
+    if check and cp.returncode != 0:
+        err = (cp.stderr or "").strip() if capture else ""
+        die("command failed (%d): %s%s" % (cp.returncode, " ".join(cmd), ("\n" + err) if err else ""))
+    return cp
+
+
+def out(cmd):
+    """stdout of a command, '' on failure."""
+    try:
+        return subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True).stdout
+    except OSError:
+        return ""
+
+
+def part_dev(dev, n):
+    """/dev/nvme0n1 -> /dev/nvme0n1p1 ; /dev/sdb -> /dev/sdb1 ; /dev/loop0 -> /dev/loop0p1"""
+    return "%sp%d" % (dev, n) if dev[-1].isdigit() else "%s%d" % (dev, n)
+
+
+def size_to_mib(s):
+    """1GiB / 8GiB / 512MiB / 2G / 512M -> int MiB"""
+    num = ""
+    for ch in s:
+        if ch.isdigit():
+            num += ch
+        else:
+            break
+    unit = s[len(num):]
+    if not num:
+        die("bad size: %s" % s)
+    n = int(num)
+    if unit in ("", "M", "MiB", "MB"):
+        return n
+    if unit in ("G", "GiB", "GB"):
+        return n * 1024
+    if unit in ("T", "TiB", "TB"):
+        return n * 1024 * 1024
+    die("bad size unit in: %s (use MiB/GiB/TiB)" % s)
+
+
+def pick_one(label, patterns):
+    """Exactly one file matching any pattern, None if none, Fatal if several."""
+    matches = sorted({m for p in patterns for m in glob.glob(p) if os.path.exists(m)})
+    if not matches:
+        return None
+    if len(matches) > 1:
+        die("%s: ambiguous, found %d candidates: %s" % (label, len(matches), " ".join(matches)))
+    return matches[0]
+
+
+def lsblk_rows(dev, cols, inverse=False):
+    """List of [col1, col2, ...] rows from lsblk -lnp (or -snp with inverse)."""
+    flag = "-snpo" if inverse else "-lnpo"
+    text = out(["lsblk", flag, ",".join(cols), dev])
+    rows = []
+    for line in text.splitlines():
+        parts = line.split(None, len(cols) - 1)
+        if parts:
+            parts += [""] * (len(cols) - len(parts))
+            rows.append(parts)
+    return rows
+
+
+def disks_of(blockdev):
+    """Whole-disk ancestors of a block device (walks LVM/LUKS/md up to the disk)."""
+    return [r[0] for r in lsblk_rows(blockdev, ["PATH", "TYPE"], inverse=True)
+            if r[1] in ("disk", "loop")]
+
+
+def host_arch():
+    m = platform.machine()
+    return {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "arm64", "arm64": "arm64"}.get(m)
+
+
+def kernel_arch(path):
+    """Architecture of a Linux kernel image, or None if unknown.
+    Handles x86 bzImage (HdrS), arm64 Image (ARM\\x64 magic), gzip-compressed
+    arm64 Image.gz, and the PE/COFF header of an EFI-stub kernel."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(1 << 20)
+    except OSError:
+        return None
+    head = raw
+    if raw[:2] == b"\x1f\x8b":
+        import zlib
+        try:
+            head = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(raw, 4096)
+        except zlib.error:
+            return None
+    if len(head) > 60 and head[56:60] == b"ARM\x64":
+        return "arm64"
+    if len(head) > 0x206 and head[0x202:0x206] == b"HdrS":
+        return "x86_64"
+    if head[:2] == b"MZ" and len(head) > 0x40:
+        pe = int.from_bytes(head[0x3C:0x40], "little")
+        if len(head) > pe + 6 and head[pe:pe + 4] == b"PE\0\0":
+            return {0x8664: "x86_64", 0xAA64: "arm64"}.get(int.from_bytes(head[pe + 4:pe + 6], "little"))
+    return None
+
+
+def elf_arch(path):
+    """Architecture of an ELF binary (e.g. the extracted /bin/bash), or None."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(20)
+    except OSError:
+        return None
+    if head[:4] != b"\x7fELF" or len(head) < 20:
+        return None
+    return {0x3E: "x86_64", 0xB7: "arm64"}.get(int.from_bytes(head[18:20], "little"))
+
+
+def is_mounted(path):
+    return subprocess.run(["mountpoint", "-q", path], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+# =============================================================================
+# The flasher
+# =============================================================================
+class Flasher:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.dry = bool(cfg["DRY_RUN"])
+        self.dev = cfg["DEVICE"]
+        self.dev_real = os.path.realpath(self.dev)
+        self.mode = cfg["MODE"]
+        self.boot_name = cfg["BOOT_NAME"]
+        self.arch_cfg = cfg["ARCH"] or "auto"
+        self.arch = None                 # decided by set_arch()
+        self.arch_source = ""
+        self.extra_cmdline = cfg["EXTRA_CMDLINE"] or ""
+        self.rootfs = cfg["ROOTFS"]
+        self.rootfs_name = None
+        self.rootfs_type = None
+        self.kernel = cfg["KERNEL"]
+        self.initrd = cfg["INITRD"]
+        self.p1 = part_dev(self.dev, 1)
+        self.p2 = part_dev(self.dev, 2)
+        self.gz = ["pigz", "-dc"] if which("pigz") else ["gzip", "-dc"]
+
+    # ---- validation -------------------------------------------------------
+    def validate(self):
+        if self.mode not in ("disk", "ram"):
+            die("MODE must be 'disk' or 'ram'")
+        if not self.boot_name or any(not (c.isalnum() or c in "-_") for c in self.boot_name):
+            die("BOOT_NAME may only contain letters, digits, '-', '_': %r" % self.boot_name)
+
+        esp = self.cfg["ESP_SIZE"] or ("1GiB" if self.mode == "disk" else "8GiB")
+        self.esp_size = esp
+        self.esp_mib = size_to_mib(esp)
+        self.esp_start_mib = 1
+        self.esp_end_mib = self.esp_start_mib + self.esp_mib
+
+        if self.arch_cfg not in ("auto", "x86_64", "arm64"):
+            die("Unsupported ARCH: %s (use auto, x86_64 or arm64)" % self.arch_cfg)
+        if self.arch_cfg != "auto":
+            self.set_arch(self.arch_cfg, "CONFIG/--arch")
+        else:
+            ha = host_arch()
+            if not ha:
+                die("cannot detect this host's architecture (%s); set ARCH explicitly" % platform.machine())
+            self.set_arch(ha, "host (%s)" % platform.machine())
+
+    def set_arch(self, arch, source):
+        """Apply an architecture: GRUB target, serial default, console args, GRUB modules."""
+        if arch == "x86_64":
+            self.grub_target, self.grub_mod_dir, def_serial = "x86_64-efi", "/usr/lib/grub/x86_64-efi", "ttyS0,115200"
+        elif arch == "arm64":
+            self.grub_target, self.grub_mod_dir, def_serial = "arm64-efi", "/usr/lib/grub/arm64-efi", "ttyAMA0,115200"
+        else:
+            die("Unsupported architecture: %s" % arch)
+        self.arch, self.arch_source = arch, source
+
+        serial = self.cfg["SERIAL"] or "auto"
+        if serial == "auto":
+            serial = def_serial
+        elif serial == "none":
+            serial = ""
+        elif "," not in serial:
+            serial += ",115200"
+        self.serial = serial
+        self.serial_baud = serial.rsplit(",", 1)[1] if serial else ""
+        if serial and not self.serial_baud.isdigit():
+            die("SERIAL must be PORT,BAUD (e.g. ttyS0,115200): %s" % serial)
+        self.console_args = "console=tty1" + (" console=%sn8" % serial if serial else "")
+
+    def learn_arch(self, detected, source):
+        """Reconcile a detected architecture with the current one."""
+        if not detected:
+            if self.arch_cfg == "auto":
+                info("could not read an architecture from %s; keeping %s" % (source, self.arch))
+            return
+        if detected == self.arch:
+            if self.arch_cfg == "auto":
+                self.arch_source = source
+            return
+        if self.arch_cfg != "auto":
+            die("ARCH is %s but %s is %s. Refusing to flash a mismatched rootfs." % (self.arch, source, detected))
+        info("architecture %s detected from %s (host is %s)" % (detected, source, self.arch))
+        self.set_arch(detected, source)
+        self.ensure_grub_modules()
+
+    def ensure_grub_modules(self):
+        """GRUB needs its <arch>-efi modules on the flashing host; install for a foreign arch."""
+        ensured = self.__dict__.setdefault("_modules_ensured", set())
+        if self.arch in ensured or os.path.isfile(os.path.join(self.grub_mod_dir, "modinfo.sh")):
+            ensured.add(self.arch)
+            return
+        ensured.add(self.arch)
+        pkg_arch = "amd64" if self.arch == "x86_64" else "arm64"
+        log("Missing GRUB modules for %s at %s, installing..." % (self.arch, self.grub_mod_dir))
+        env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+        if which("apt-get"):
+            if pkg_arch != {"x86_64": "amd64", "arm64": "arm64"}.get(host_arch()):
+                sh(["dpkg", "--add-architecture", pkg_arch], dry=self.dry, env=env)
+            sh(["apt-get", "update"], dry=self.dry, env=env)
+            sh(["apt-get", "install", "-y", "grub-efi-%s-bin:%s" % (pkg_arch, pkg_arch)], dry=self.dry, env=env)
+        elif which("dnf"):
+            sh(["dnf", "install", "-y", "grub2-efi-aa64-modules" if self.arch == "arm64" else "grub2-efi-x64-modules"],
+               dry=self.dry)
+        else:
+            die("cannot auto-install %s GRUB modules; provide %s manually" % (self.arch, self.grub_mod_dir))
+        if not self.dry and not os.path.isfile(os.path.join(self.grub_mod_dir, "modinfo.sh")):
+            die("%s/modinfo.sh still missing" % self.grub_mod_dir)
+
+    def safety_checks(self):
+        if os.geteuid() != 0:
+            die("This script must be run as root.")
+        if not os.path.exists(self.dev) or not os.path.exists(self.dev_real):
+            die("Block device not found: %s" % self.dev)
+        dev_type = out(["lsblk", "-dno", "TYPE", self.dev]).strip()
+        if dev_type not in ("disk", "loop"):
+            die("%s is not a whole disk (type: %s). Use /dev/nvmeXn1, not a partition." % (self.dev, dev_type or "unknown"))
+
+        self.refuse_if_on_target("/", "the running root filesystem")
+        self.refuse_if_on_target("/usr", "the running system's /usr")
+        self.refuse_if_on_target("/boot", "the running system's /boot")
+        self.refuse_if_on_target("/boot/efi", "the running system's ESP")
+
+        missing = [t for t in ("parted", "mkfs.vfat", "mkfs.ext4", "grub-install", "blkid", "wipefs", "lsblk")
+                   if not which(t)]
+        if missing:
+            msg = ("missing tools: %s (apt install parted dosfstools e2fsprogs grub-efi-%s-bin util-linux)"
+                   % (" ".join(missing), "amd64" if self.arch == "x86_64" else "arm64"))
+            if self.dry:
+                print("WARNING: " + msg, flush=True)
+            else:
+                die(msg)
+        self.tools_checked = True
+
+    def refuse_if_on_target(self, path, what):
+        src = out(["findmnt", "-no", "SOURCE", "-T", path]).strip().split("[", 1)[0]
+        if not src or not os.path.exists(src):
+            return  # tmpfs / overlay / RAM root -> nothing to compare
+        try:
+            import stat
+            if not stat.S_ISBLK(os.stat(src).st_mode):
+                return
+        except OSError:
+            return
+        for d in disks_of(src):
+            if os.path.realpath(d) == self.dev_real:
+                die("%s holds %s (%s is on %s). Boot from another disk or USB and retry." % (self.dev, what, path, src))
+
+    # ---- input files ------------------------------------------------------
+    def resolve_inputs(self):
+        base = self.cfg["SEARCH_DIR"] or "."
+        sub = os.path.join(base, self.boot_name)
+        dirs = [sub, base] if os.path.isdir(sub) else [base]
+
+        def find(label, names):
+            for d in dirs:
+                hit = pick_one(label, [os.path.join(d, n) for n in names])
+                if hit:
+                    return hit
+            return None
+
+        if not self.rootfs:
+            if self.mode == "disk":
+                self.rootfs = (find("rootfs tar.gz", ["*.tar.gz", "*.tgz"])
+                               or find("rootfs cpio.gz", ["*.cpio.gz", "*.gz.cpio"]))
+            else:
+                self.rootfs = find("rootfs cpio.gz", ["*.cpio.gz", "*.gz.cpio"])
+        if not self.rootfs:
+            die("no rootfs archive found in %s; set CONFIG['ROOTFS'] or pass --rootfs" % dirs)
+        if not os.path.isfile(self.rootfs):
+            die("rootfs archive not found: %s" % self.rootfs)
+        self.rootfs_name = self.rootfs                 # user-visible name decides the type
+        self.rootfs = os.path.realpath(self.rootfs)
+        n = self.rootfs_name
+        if n.endswith((".cpio.gz", ".gz.cpio")):
+            self.rootfs_type = "cpio"
+        elif n.endswith((".tar.gz", ".tgz")):
+            self.rootfs_type = "tar"
+        else:
+            die("rootfs must be .cpio.gz or .tar.gz: %s" % n)
+        if self.mode == "ram" and self.rootfs_type != "cpio":
+            die("ram mode needs a .cpio.gz rootfs")
+        self.check_archive_content()
+
+        if not self.kernel:
+            self.kernel = find("kernel", ["vmlinuz*"])
+        if not self.initrd:
+            self.initrd = find("initrd", ["initrd.img*"])
+        if self.mode == "ram" and not self.kernel:
+            die("ram mode needs a kernel (CONFIG['KERNEL'] / --kernel)")
+        if self.kernel and not os.path.isfile(self.kernel):
+            die("kernel not found: %s" % self.kernel)
+        if self.initrd and not os.path.isfile(self.initrd):
+            die("initrd not found: %s" % self.initrd)
+
+        # architecture: from the kernel image when we have one
+        if self.kernel:
+            self.learn_arch(kernel_arch(self.kernel), "kernel %s" % self.kernel)
+        elif self.arch_cfg == "auto":
+            info("no kernel file to read the architecture from; assuming %s, re-checked after extraction" % self.arch)
+        self.ensure_grub_modules()
+
+        if self.mode == "disk" and self.rootfs_type == "cpio" and not which("cpio"):
+            if self.dry:
+                print("WARNING: missing tool: cpio", flush=True)
+            else:
+                die("missing tool: cpio (apt install cpio)")
+
+        # inputs must not live on the disk that is about to be erased
+        self.refuse_if_on_target(os.path.dirname(self.rootfs), "the rootfs archive being flashed")
+        if self.kernel:
+            self.refuse_if_on_target(os.path.dirname(os.path.realpath(self.kernel)), "the kernel file")
+        if self.initrd:
+            self.refuse_if_on_target(os.path.dirname(os.path.realpath(self.initrd)), "the initrd file")
+
+        # ram mode: must fit on the FAT32 ESP - check BEFORE the disk is wiped
+        if self.mode == "ram":
+            rootfs_bytes = os.stat(self.rootfs).st_size
+            need_mib = (rootfs_bytes + os.stat(self.kernel).st_size) // (1024 * 1024) + 64
+            if need_mib >= self.esp_mib:
+                die("ESP %s too small for rootfs+kernel (~%d MiB); raise ESP_SIZE" % (self.esp_size, need_mib))
+            if rootfs_bytes >= 4 * 1024 ** 3:
+                die("cpio.gz is >= 4 GiB, too big for FAT32. Rebuild smaller (FIRMWARE_MODE=gpunic, SLIM_TOOLS=1) or use MODE disk")
+
+    def check_archive_content(self):
+        """Suffix must match the gzip payload: newc cpio '070701', tar 'ustar'@257."""
+        try:
+            with gzip.open(self.rootfs, "rb") as f:
+                head = f.read(262)
+        except (OSError, EOFError) as e:
+            die("%s is not a readable gzip archive (%s)" % (self.rootfs_name, e))
+        if not head:
+            die("%s is not a readable gzip archive" % self.rootfs_name)
+        if self.rootfs_type == "cpio" and head[:6] not in (b"070701", b"070702"):
+            die("%s is named .cpio.gz but does not contain a newc cpio stream" % self.rootfs_name)
+        if self.rootfs_type == "tar" and head[257:262] != b"ustar":
+            die("%s is named .tar.gz but does not contain a tar stream" % self.rootfs_name)
+
+    # ---- summary ----------------------------------------------------------
+    def summary(self):
+        print(flush=True)
+        log("Current layout of %s:" % self.dev)
+        print(out(["lsblk", "-o", "NAME,SIZE,TYPE,FSTYPE,LABEL,MOUNTPOINTS", self.dev]), flush=True)
+        size = out(["lsblk", "-dno", "SIZE", self.dev]).strip() or "?"
+        print("=" * 60)
+        print(" Mode           : %s" % self.mode)
+        print(" Architecture   : %s (%s) from %s" % (self.arch, self.grub_target, self.arch_source))
+        print(" Boot name      : %s" % self.boot_name)
+        print(" Target device  : %s  (%s)" % (self.dev, size))
+        print(" Partition 1    : %s  ESP  FAT32  %s" % (self.p1, self.esp_size))
+        print(" Partition 2    : %s  %s ext4   rest of disk (100%%)" % (self.p2, "root" if self.mode == "disk" else "data"))
+        print(" Rootfs archive : %s (%s)" % (self.rootfs, self.rootfs_type))
+        if self.mode == "disk" and self.rootfs_type == "cpio":
+            print(" NOTE           : cpio carries no xattrs/ACLs/file capabilities (setcap);")
+            print("                  for a disk install rootfs.tar.gz is the better input.")
+        print(" Kernel         : %s" % (self.kernel or "(from archive /boot)"))
+        print(" Initrd         : %s" % (self.initrd or "(from archive /boot)"))
+        print(" Console        : %s" % self.console_args)
+        if self.extra_cmdline:
+            print(" Extra cmdline  : %s" % self.extra_cmdline)
+        print(" Dry run        : %s" % self.dry)
+        print("=" * 60)
+        print(flush=True)
+        if not self.dry:
+            print("WARNING: erasing ALL DATA on %s now (unattended mode, no prompt)." % self.dev, flush=True)
+
+    # ---- release holders --------------------------------------------------
+    def release_device(self):
+        """Tear down mounts / swap / LVM / dm-crypt / md from the top of the stack down."""
+        rows = lsblk_rows(self.dev, ["PATH", "TYPE"])
+        for path, typ in reversed(rows):
+            if not path:
+                continue
+            for mp in out(["findmnt", "-rno", "TARGET", "-S", path]).splitlines():
+                mp = mp.strip()
+                if not mp:
+                    continue
+                info("umount %s  (%s)" % (mp, path))
+                if sh(["umount", mp], check=False, quiet=True, dry=self.dry).returncode != 0:
+                    sh(["umount", "-l", mp], check=False, quiet=True, dry=self.dry)
+            if not self.dry and self._is_swap(path):
+                info("swapoff " + path)
+                if sh(["swapoff", path], check=False, quiet=True).returncode != 0:
+                    die("swapoff %s failed (swap in use); free memory and retry" % path)
+            if typ == "lvm":
+                info("deactivate LVM volume " + path)
+                if not (which("lvchange") and sh(["lvchange", "-an", path], check=False, quiet=True, dry=self.dry).returncode == 0):
+                    sh(["dmsetup", "remove", path], check=False, quiet=True, dry=self.dry)
+            elif typ == "crypt":
+                info("close dm-crypt volume " + path)
+                if not (which("cryptsetup") and sh(["cryptsetup", "close", path], check=False, quiet=True, dry=self.dry).returncode == 0):
+                    sh(["dmsetup", "remove", path], check=False, quiet=True, dry=self.dry)
+            elif typ.startswith("raid") or typ == "linear":
+                info("stop md device " + path)
+                if which("mdadm"):
+                    sh(["mdadm", "--stop", path], check=False, quiet=True, dry=self.dry)
+            elif typ.startswith("dm") or typ == "mpath":
+                info("remove dm device " + path)
+                sh(["dmsetup", "remove", path], check=False, quiet=True, dry=self.dry)
+        if not self.dry and which("udevadm"):
+            sh(["udevadm", "settle"], check=False, quiet=True)
+
+    @staticmethod
+    def _is_swap(path):
+        try:
+            with open("/proc/swaps") as f:
+                return any(line.split()[0] == path for line in f.readlines()[1:] if line.strip())
+        except OSError:
+            return False
+
+    def verify_released(self):
+        busy = []
+        mounted = [r for r in lsblk_rows(self.dev, ["PATH", "MOUNTPOINTS"]) if r[1]]
+        if mounted:
+            busy.append("  still mounted:\n" + "\n".join("    %s %s" % (r[0], r[1]) for r in mounted))
+        stacked = [r for r in lsblk_rows(self.dev, ["PATH", "TYPE"]) if r[1] not in ("disk", "part", "loop")]
+        if stacked:
+            busy.append("  stacked devices still active (LVM/LUKS/md):\n" +
+                        "\n".join("    %s (%s)" % (r[0], r[1]) for r in stacked))
+        base = os.path.basename(self.dev_real)
+        holders = glob.glob("/sys/class/block/%s/holders/*" % base) + glob.glob("/sys/class/block/%s/*/holders/*" % base)
+        if holders:
+            busy.append("  kernel holders:\n" + "\n".join("    " + os.path.basename(h) for h in holders))
+        if any(self._is_swap(r[0]) for r in lsblk_rows(self.dev, ["PATH"])):
+            busy.append("  active swap on " + self.dev)
+        if not busy:
+            return
+        text = "\n".join(busy)
+        if self.dry:
+            print("WARNING: %s is currently in use; the real run will release:\n%s" % (self.dev, text), flush=True)
+            return
+        print("ERROR: %s is still in use after trying to release it:\n%s\n" % (self.dev, text), flush=True)
+        print(out(["lsblk", "-o", "NAME,TYPE,FSTYPE,MOUNTPOINTS", self.dev]), flush=True)
+        die("free the holders above (vgchange -an <vg> / cryptsetup close / mdadm --stop / umount / swapoff) and retry")
+
+    # ---- partition / format -----------------------------------------------
+    def wait_for_part(self, p):
+        deadline = time.time() + float(self.cfg["PART_TIMEOUT"])
+        while time.time() < deadline:
+            if os.path.exists(p):
+                return
+            time.sleep(0.5)
+        die("partition did not appear: %s" % p)
+
+    def partition_and_format(self):
+        log("Releasing anything that holds %s" % self.dev)
+        self.release_device()
+        self.verify_released()
+
+        log("Wiping signatures and creating GPT")
+        cp = sh(["wipefs", "-a", self.dev], check=False, capture=True, dry=self.dry)
+        if cp.returncode != 0:
+            print(out(["lsblk", "-o", "NAME,TYPE,FSTYPE,MOUNTPOINTS", self.dev]), flush=True)
+            if which("fuser"):
+                print(out(["fuser", "-vm"] + glob.glob(self.dev + "*")), flush=True)
+            die("wipefs could not claim %s exclusively (%s). See holders above." % (self.dev, (cp.stderr or "").strip()))
+        if which("sgdisk"):
+            sh(["sgdisk", "--zap-all", self.dev], check=False, quiet=True, dry=self.dry)
+        sh(["parted", "-s", self.dev, "mklabel", "gpt"], dry=self.dry)
+        sh(["parted", "-s", "-a", "optimal", self.dev,
+            "mkpart", "ESP", "fat32", "%dMiB" % self.esp_start_mib, "%dMiB" % self.esp_end_mib,
+            "set", "1", "esp", "on"], dry=self.dry)
+        sh(["parted", "-s", "-a", "optimal", self.dev,
+            "mkpart", "root" if self.mode == "disk" else "data", "ext4", "%dMiB" % self.esp_end_mib, "100%"], dry=self.dry)
+        if not self.dry:
+            if which("partprobe"):
+                sh(["partprobe", self.dev], check=False, quiet=True)
+            if which("udevadm"):
+                sh(["udevadm", "settle"], check=False, quiet=True)
+            self.wait_for_part(self.p1)
+            self.wait_for_part(self.p2)
+
+        log("Formatting")
+        # old LVM / filesystem signatures inside the new ranges would otherwise
+        # be re-detected by udev; mkfs.vfat does not clear them
+        sh(["wipefs", "-a", self.p1], check=False, quiet=True, dry=self.dry)
+        sh(["wipefs", "-a", self.p2], check=False, quiet=True, dry=self.dry)
+        sh(["mkfs.vfat", "-F32", "-n", "EFI", self.p1], quiet=True, dry=self.dry)
+        sh(["mkfs.ext4", "-F", "-q", "-L", "rootfs" if self.mode == "disk" else "data", self.p2], dry=self.dry)
+
+    # ---- extraction pipeline -----------------------------------------------
+    def extract(self):
+        if self.rootfs_type == "tar":
+            consumer = ["tar", "--numeric-owner", "--xattrs", "--xattrs-include=*", "--acls", "-xpf", "-", "-C", ROOT_MNT]
+            cwd = None
+        else:
+            consumer = ["cpio", "-idmu", "--sparse", "--quiet", "--no-absolute-filenames"]
+            cwd = ROOT_MNT
+        p_gz = subprocess.Popen(self.gz + [self.rootfs], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        p_x = subprocess.Popen(consumer, stdin=p_gz.stdout, stdout=subprocess.DEVNULL, cwd=cwd)
+        p_gz.stdout.close()
+        rc_x = p_x.wait()
+        rc_gz = p_gz.wait()
+        if rc_gz != 0:
+            die("decompressing %s failed (exit %d)" % (self.rootfs_name, rc_gz))
+        if rc_x != 0:
+            die("%s extraction failed (exit %d)" % (consumer[0], rc_x))
+        os.sync()
+
+    # ---- disk mode --------------------------------------------------------
+    def install_disk(self):
+        log("Mounting root")
+        sh(["mkdir", "-p", ROOT_MNT], dry=self.dry)
+        sh(["mount", self.p2, ROOT_MNT], dry=self.dry)
+
+        # ESP is mounted only AFTER the extract: the archive contains an empty
+        # ./boot/efi and restoring its mode/owner onto a mounted vfat makes
+        # tar/cpio exit non-zero.
+        log("Extracting %s onto %s (this takes a while)" % (self.rootfs, self.p2))
+        if not self.dry:
+            self.extract()
+            if not (os.access(os.path.join(ROOT_MNT, "sbin/init"), os.X_OK)
+                    or os.access(os.path.join(ROOT_MNT, "usr/lib/systemd/systemd"), os.X_OK)):
+                die("extracted tree has no /sbin/init - is %s really a rootfs archive?" % self.rootfs_name)
+
+        for d in ("dev", "proc", "sys", "run", "tmp", "boot/efi"):
+            sh(["mkdir", "-p", os.path.join(ROOT_MNT, d)], dry=self.dry)
+        if not self.dry:
+            os.chmod(os.path.join(ROOT_MNT, "tmp"), 0o1777)
+
+        log("Mounting ESP at /boot/efi")
+        sh(["mount", self.p1, os.path.join(ROOT_MNT, "boot/efi")], dry=self.dry)
+
+        log("Locating kernel inside the rootfs")
+        kver, in_kernel, in_initrd = "", "/boot/vmlinuz-<KVER>", "/boot/initrd.img-<KVER>"
+        if not self.dry:
+            kernels = glob.glob(os.path.join(ROOT_MNT, "boot/vmlinuz-*"))
+            if kernels:
+                kernels.sort(key=lambda p: [int(x) if x.isdigit() else x for x in
+                                            os.path.basename(p)[len("vmlinuz-"):].replace("-", ".").split(".")])
+                kver = os.path.basename(kernels[-1])[len("vmlinuz-"):]
+                in_kernel = "/boot/vmlinuz-" + kver
+                # the rootfs decides the architecture: its kernel first, its /bin/bash as backup
+                self.learn_arch(kernel_arch(kernels[-1]) or elf_arch(os.path.join(ROOT_MNT, "bin/bash")),
+                                "rootfs " + in_kernel)
+                in_initrd = ("/boot/initrd.img-" + kver
+                             if os.path.isfile(os.path.join(ROOT_MNT, "boot/initrd.img-" + kver)) else "")
+            else:
+                if not self.kernel:
+                    die("archive has no /boot/vmlinuz-* and no KERNEL was given")
+                info("archive has no kernel; using %s" % self.kernel)
+                shutil.copy2(self.kernel, os.path.join(ROOT_MNT, "boot/vmlinuz"))
+                in_kernel = "/boot/vmlinuz"
+                in_initrd = ""
+                self.learn_arch(elf_arch(os.path.join(ROOT_MNT, "bin/bash")), "rootfs /bin/bash")
+                if self.initrd:
+                    shutil.copy2(self.initrd, os.path.join(ROOT_MNT, "boot/initrd.img"))
+                    in_initrd = "/boot/initrd.img"
+            info("kernel : " + in_kernel)
+            info("initrd : " + (in_initrd or "(none - kernel must have ext4+nvme built in)"))
+            if kver and not (os.path.isdir(os.path.join(ROOT_MNT, "lib/modules", kver))
+                             or os.path.isdir(os.path.join(ROOT_MNT, "usr/lib/modules", kver))):
+                info("WARNING: no /lib/modules/%s in rootfs; hardware drivers may be missing" % kver)
+
+        log("Writing /etc/fstab with target UUIDs")
+        if not self.dry:
+            root_uuid = out(["blkid", "-s", "UUID", "-o", "value", self.p2]).strip()
+            esp_uuid = out(["blkid", "-s", "UUID", "-o", "value", self.p1]).strip()
+            root_partuuid = out(["blkid", "-s", "PARTUUID", "-o", "value", self.p2]).strip()
+            if not (root_uuid and esp_uuid and root_partuuid):
+                die("blkid could not read UUIDs of the new partitions")
+            with open(os.path.join(ROOT_MNT, "etc/fstab"), "w") as f:
+                f.write("# Generated by nvme_rootfs.py for %s\n" % self.dev)
+                f.write("UUID=%s  /          ext4  defaults,errors=remount-ro  0 1\n" % root_uuid)
+                f.write("UUID=%s   /boot/efi  vfat  umask=0077                  0 1\n" % esp_uuid)
+        else:
+            root_uuid, root_partuuid = "<root-uuid>", "<root-partuuid>"
+            info("[dry-run] fstab: UUID=<root-uuid> / ext4 ; UUID=<esp-uuid> /boot/efi vfat")
+
+        log("Installing GRUB (%s) to %s" % (self.grub_target, self.p1))
+        efi_dir = os.path.join(ROOT_MNT, "boot/efi")
+        boot_dir = os.path.join(ROOT_MNT, "boot")
+        base = ["grub-install", "--target=" + self.grub_target, "--efi-directory=" + efi_dir,
+                "--boot-directory=" + boot_dir, "--recheck"]
+        # 1) removable path \EFI\BOOT\BOOT*.EFI: boots on any firmware, no NVRAM needed
+        sh(base + ["--removable", "--no-nvram"], quiet=True, dry=self.dry)
+        # 2) named entry + NVRAM boot entry (harmless if this host is not UEFI)
+        if not self.dry:
+            if sh(base + ["--bootloader-id=" + self.boot_name], check=False, quiet=True).returncode != 0:
+                sh(base + ["--bootloader-id=" + self.boot_name, "--no-nvram"], check=False, quiet=True)
+        else:
+            info("[dry-run] grub-install --bootloader-id=%s (+ NVRAM entry when possible)" % self.boot_name)
+
+        log("Writing /boot/grub/grub.cfg")
+        # root=PARTUUID works with or without an initramfs. update-grub on the
+        # target regenerates this later and keeps the serial console via
+        # /etc/default/grub.d/*.cfg
+        cmdline = "%s %s" % (self.console_args, self.extra_cmdline)
+        if not self.dry:
+            os.makedirs(os.path.join(ROOT_MNT, "boot/grub"), exist_ok=True)
+            cfg = ["set timeout=3", "set default=0"]
+            if self.serial:
+                cfg += ["serial --unit=0 --speed=%s" % self.serial_baud,
+                        "terminal_input console serial", "terminal_output console serial"]
+            cfg += ["", 'menuentry "%s (NVMe, %s)" {' % (self.boot_name, self.arch),
+                    "    search --no-floppy --fs-uuid --set=root %s" % root_uuid,
+                    "    linux %s root=PARTUUID=%s ro %s" % (in_kernel, root_partuuid, cmdline.strip())]
+            if in_initrd:
+                cfg.append("    initrd %s" % in_initrd)
+            cfg += ["}", ""]
+            with open(os.path.join(ROOT_MNT, "boot/grub/grub.cfg"), "w") as f:
+                f.write("\n".join(cfg))
+            os.makedirs(os.path.join(ROOT_MNT, "etc/default/grub.d"), exist_ok=True)
+            with open(os.path.join(ROOT_MNT, "etc/default/grub.d/98-nvme-rootfs.cfg"), "w") as f:
+                f.write('GRUB_CMDLINE_LINUX_DEFAULT="%s"\nGRUB_TIMEOUT=3\nGRUB_DISABLE_OS_PROBER=true\n' % cmdline.strip())
+        else:
+            info("[dry-run] menuentry: linux %s root=PARTUUID=%s ro %s" % (in_kernel, root_partuuid, cmdline.strip()))
+
+        self.finalize_chroot(kver)
+
+        log("Result")
+        if not self.dry:
+            os.sync()
+            print(out(["df", "-h", ROOT_MNT, efi_dir]), flush=True)
+            for e in sorted(glob.glob(os.path.join(efi_dir, "EFI", "*"))):
+                info("EFI/" + os.path.basename(e))
+
+    def finalize_chroot(self, kver):
+        """Let the target's own grub/initramfs tooling finish the job (stock-Ubuntu result)."""
+        log("Finalizing bootloader from inside the target (chroot)")
+        host = platform.machine()
+        same_arch = (self.arch, host) in (("x86_64", "x86_64"), ("arm64", "aarch64"))
+        if self.dry:
+            info("[dry-run] chroot grub-install + update-initramfs + update-grub (if same arch and grub present in rootfs)")
+            return
+        if not (same_arch and os.access(os.path.join(ROOT_MNT, "usr/sbin/grub-install"), os.X_OK)
+                and os.access(os.path.join(ROOT_MNT, "usr/sbin/update-grub"), os.X_OK)):
+            info("skipped (cross-arch host or no grub-install in rootfs); manual grub.cfg is used")
+            return
+        # The archive's initrd may carry the BUILD host's swap UUID as RESUME
+        # device -> 30 s stall on every boot. This disk has no swap.
+        conf_d = os.path.join(ROOT_MNT, "etc/initramfs-tools")
+        if os.path.isdir(conf_d):
+            os.makedirs(os.path.join(conf_d, "conf.d"), exist_ok=True)
+            with open(os.path.join(conf_d, "conf.d/resume"), "w") as f:
+                f.write("RESUME=none\n")
+        sh(["mount", "--rbind", "/dev", ROOT_MNT + "/dev"])
+        sh(["mount", "--make-rslave", ROOT_MNT + "/dev"])
+        sh(["mount", "-t", "proc", "proc", ROOT_MNT + "/proc"])
+        sh(["mount", "--rbind", "/sys", ROOT_MNT + "/sys"])
+        sh(["mount", "--make-rslave", ROOT_MNT + "/sys"])
+        sh(["mount", "-t", "tmpfs", "tmpfs", ROOT_MNT + "/run"])
+        script = (
+            "set -e\n"
+            "grub-install --target=%(t)s --efi-directory=/boot/efi --bootloader-id=%(b)s --recheck 2>/dev/null || "
+            "grub-install --target=%(t)s --efi-directory=/boot/efi --bootloader-id=%(b)s --recheck --no-nvram\n"
+            "if [ -n '%(k)s' ]; then update-initramfs -u -k '%(k)s' 2>/dev/null || update-initramfs -c -k '%(k)s' || true; fi\n"
+            "update-grub\n" % {"t": self.grub_target, "b": self.boot_name, "k": kver})
+        env = dict(os.environ, DEBIAN_FRONTEND="noninteractive", DEBCONF_NONINTERACTIVE_SEEN="true")
+        cp = sh(["chroot", ROOT_MNT, "/bin/bash", "-c", script], check=False, env=env)
+        if cp.returncode == 0:
+            info("OK: target's own GRUB installed and grub.cfg generated by update-grub")
+        else:
+            info("WARNING: chroot finalize failed (exit %d); keeping the manually written grub.cfg" % cp.returncode)
+        for m in ("run", "sys", "proc", "dev"):
+            sh(["umount", "-Rl", os.path.join(ROOT_MNT, m)], check=False, quiet=True)
+
+    # ---- ram mode ---------------------------------------------------------
+    def install_ram(self):
+        log("Mounting ESP")
+        sh(["mkdir", "-p", ESP_MNT], dry=self.dry)
+        sh(["mount", self.p1, ESP_MNT], dry=self.dry)
+
+        log("Installing GRUB (%s) to %s" % (self.grub_target, self.p1))
+        base = ["grub-install", "--target=" + self.grub_target, "--efi-directory=" + ESP_MNT,
+                "--boot-directory=" + ESP_MNT + "/boot", "--recheck"]
+        sh(base + ["--removable", "--no-nvram"], quiet=True, dry=self.dry)
+        if not self.dry:
+            sh(base + ["--bootloader-id=" + self.boot_name], check=False, quiet=True)
+
+        log("Copying kernel and initramfs rootfs")
+        bdir = os.path.join(ESP_MNT, "boot", self.boot_name)
+        sh(["mkdir", "-p", bdir], dry=self.dry)
+        sh(["cp", self.kernel, os.path.join(bdir, "vmlinuz")], dry=self.dry)
+        sh(["cp", self.rootfs, os.path.join(bdir, "initramfs.img")], dry=self.dry)
+
+        log("Writing grub.cfg (RAM root, rdinit=/init)")
+        cmdline = ("rw init_on_alloc=0 rdinit=/init %s %s" % (self.console_args, self.extra_cmdline)).strip()
+        if not self.dry:
+            entries = os.path.join(ESP_MNT, "boot/grub/entries")
+            os.makedirs(entries, exist_ok=True)
+            with open(os.path.join(entries, self.boot_name + ".cfg"), "w") as f:
+                f.write('menuentry "%s (UEFI RAM RootFS from NVMe, %s)" {\n'
+                        "    linux /boot/%s/vmlinuz %s\n"
+                        "    initrd /boot/%s/initramfs.img\n}\n"
+                        % (self.boot_name, self.arch, self.boot_name, cmdline, self.boot_name))
+            cfg = ["set timeout=5", "set default=0"]
+            if self.serial:
+                cfg += ["serial --unit=0 --speed=%s" % self.serial_baud,
+                        "terminal_input console serial", "terminal_output console serial"]
+            cfg.append("")
+            for e in sorted(glob.glob(os.path.join(entries, "*.cfg"))):
+                with open(e) as f:
+                    cfg.append(f.read())
+            with open(os.path.join(ESP_MNT, "boot/grub/grub.cfg"), "w") as f:
+                f.write("\n".join(cfg))
+            os.sync()
+            print(out(["df", "-h", ESP_MNT]), flush=True)
+        else:
+            info("[dry-run] menuentry: linux /boot/%s/vmlinuz %s" % (self.boot_name, cmdline))
+
+    # ---- cleanup ----------------------------------------------------------
+    def cleanup(self):
+        for m in (ROOT_MNT + "/dev/pts", ROOT_MNT + "/dev", ROOT_MNT + "/proc", ROOT_MNT + "/sys",
+                  ROOT_MNT + "/run", ROOT_MNT + "/boot/efi", ROOT_MNT, ESP_MNT):
+            if is_mounted(m):
+                subprocess.run(["umount", "-Rl", m], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    # ---- main flow --------------------------------------------------------
+    def run(self):
+        self.validate()
+        self.safety_checks()
+        self.resolve_inputs()
+        self.summary()
+        try:
+            self.partition_and_format()
+            if self.mode == "disk":
+                self.install_disk()
+            else:
+                self.install_ram()
+        finally:
+            self.cleanup()
+
+        print(flush=True)
+        print("=" * 60)
+        if self.dry:
+            print("DRY RUN complete - nothing was written to %s." % self.dev)
+        else:
+            print("SUCCESS: %s is ready (%s mode)." % (self.dev, self.mode))
+        print(flush=True)
+        print(out(["lsblk", "-o", "NAME,SIZE,TYPE,FSTYPE,LABEL", self.dev]), flush=True)
+        print("Next steps:")
+        print("  1. Boot the target system from %s in UEFI mode" % self.dev)
+        print("     (BIOS entry '%s' or the fallback \\EFI\\BOOT entry)" % self.boot_name)
+        if self.mode == "disk":
+            print("  2. Login on tty1/serial (root autologin if the clone enabled it)")
+            print("  3. Verify:  /usr/local/sbin/vr-verify-server.sh root")
+        else:
+            print("  2. The OS runs from RAM; changes are lost on reboot")
+            print("  3. Persistent storage: mount %s (label 'data') from inside the OS" % self.p2)
+        print("=" * 60, flush=True)
+
+
+# =============================================================================
+# Command line: every option is optional and overrides CONFIG
+# =============================================================================
+def parse_args(argv):
+    p = argparse.ArgumentParser(
+        description="Flash a cloned rootfs (.cpio.gz / .tar.gz) onto an NVMe and make it boot. "
+                    "All parameters default to the CONFIG block in the script.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    p.add_argument("--device", default=CONFIG["DEVICE"], help="whole target disk (never a partition)")
+    p.add_argument("--boot-name", default=CONFIG["BOOT_NAME"], help="GRUB label / EFI bootloader id")
+    p.add_argument("--arch", choices=["auto", "x86_64", "arm64"], default=CONFIG["ARCH"],
+                   help="auto = detect from the kernel image / rootfs")
+    p.add_argument("--mode", choices=["disk", "ram"], default=CONFIG["MODE"])
+    p.add_argument("--esp-size", default=CONFIG["ESP_SIZE"], help="e.g. 1GiB, 8GiB, 512MiB")
+    p.add_argument("--search-dir", default=CONFIG["SEARCH_DIR"], help="where to look for input files")
+    p.add_argument("--rootfs", default=CONFIG["ROOTFS"], help=".cpio.gz or .tar.gz")
+    p.add_argument("--kernel", default=CONFIG["KERNEL"], help="vmlinuz (required in ram mode)")
+    p.add_argument("--initrd", default=CONFIG["INITRD"], help="initrd.img (disk-mode fallback only)")
+    p.add_argument("--serial", default=CONFIG["SERIAL"], help="auto | none | PORT,BAUD")
+    p.add_argument("--cmdline", default=CONFIG["EXTRA_CMDLINE"], help="extra kernel arguments")
+    p.add_argument("--dry-run", action="store_true", default=CONFIG["DRY_RUN"], help="print steps, touch nothing")
+    p.add_argument("--yes", action="store_true", help="accepted for compatibility (the script never prompts)")
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    a = parse_args(sys.argv[1:] if argv is None else argv)
+    cfg = dict(CONFIG)
+    cfg.update({
+        "DEVICE": a.device, "BOOT_NAME": a.boot_name, "ARCH": a.arch, "MODE": a.mode,
+        "ESP_SIZE": a.esp_size, "SEARCH_DIR": a.search_dir, "ROOTFS": a.rootfs,
+        "KERNEL": a.kernel, "INITRD": a.initrd, "SERIAL": a.serial,
+        "EXTRA_CMDLINE": a.cmdline, "DRY_RUN": a.dry_run,
+    })
+    # unattended: nothing may ever read the terminal
+    try:
+        sys.stdin = open(os.devnull)
+    except OSError:
+        pass
+    os.environ["DEBIAN_FRONTEND"] = "noninteractive"
+    os.environ["DEBCONF_NONINTERACTIVE_SEEN"] = "true"
+
+    flasher = Flasher(cfg)
+    try:
+        flasher.run()
+    except Fatal as e:
+        flasher.cleanup()
+        print("ERROR: %s" % e, file=sys.stderr, flush=True)
+        return 1
+    except KeyboardInterrupt:
+        flasher.cleanup()
+        print("ERROR: interrupted", file=sys.stderr, flush=True)
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

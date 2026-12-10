@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=NVMe Flash
+Comment=Flash rootfs and kernel to NVMe
+Exec=/usr/local/lib/nvme-flash/open-ui.sh
+Terminal=false
+X-GNOME-Autostart-Delay=3
+X-GNOME-Autostart-enabled=true
+NoDisplay=true

@@ -1,0 +1,17 @@
+[Unit]
+Description=NVMe flash text UI on every active kernel console
+After=basic.target systemd-udevd.service
+Conflicts=getty@tty1.service
+
+[Service]
+Type=simple
+Environment=TERM=linux LANG=C.UTF-8 PYTHONUTF8=1
+ExecStart=/usr/local/lib/nvme-flash/console-launcher.sh
+Restart=always
+RestartSec=2
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=nvme-flash.target

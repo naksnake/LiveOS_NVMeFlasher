@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""nvme_flash_core.py - UI-independent helpers (disk listing, payload scan, command building)."""
+
+import json
+import os
+import re
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BACKEND_CANDIDATES = [os.path.join(HERE, "nvme_rootfs.py"), "/usr/local/sbin/nvme_rootfs.py"]
+
+# Where the payload (rootfs + kernel) may live. First existing wins, all are merged.
+PAYLOAD_DIRS = [
+    os.environ.get("NVME_PAYLOAD", ""),
+    "/run/live/medium/payload",
+    "/lib/live/mount/medium/payload",
+    "/cdrom/payload",
+    "/mnt/payload",
+]
+PAYLOAD_LABELS = ("PAYLOAD", "NVMEPAYLOAD")           # extra USB partition holding the files
+ROOTFS_SUFFIXES = (".cpio.gz", ".gz.cpio", ".tar.gz", ".tgz")
+
+# (substring of a backend "==> " line, progress %, label) in the order the backend prints them
+STAGES_DISK = [
+    ("Releasing anything", 4, "釋放磁碟占用"),
+    ("Wiping signatures", 8, "清除舊資料 / 建立 GPT"),
+    ("Formatting", 14, "格式化分割區"),
+    ("Mounting root", 18, "掛載 root"),
+    ("Extracting", 22, "解開 rootfs（最久，請耐心等待）"),
+    ("Mounting ESP", 72, "掛載 ESP"),
+    ("Locating kernel", 76, "尋找 kernel"),
+    ("Writing /etc/fstab", 80, "寫入 fstab"),
+    ("Installing GRUB", 84, "安裝 GRUB"),
+    ("Writing /boot/grub/grub.cfg", 88, "寫入 grub.cfg"),
+    ("Finalizing bootloader", 92, "chroot 內完成 bootloader"),
+    ("Result", 98, "收尾"),
+]
+STAGES_RAM = [
+    ("Releasing anything", 5, "釋放磁碟占用"),
+    ("Wiping signatures", 10, "清除舊資料 / 建立 GPT"),
+    ("Formatting", 20, "格式化分割區"),
+    ("Mounting ESP", 30, "掛載 ESP"),
+    ("Installing GRUB", 40, "安裝 GRUB"),
+    ("Copying kernel and initramfs", 55, "複製 vmlinuz + rootfs 到 ESP（最久）"),
+    ("Writing grub.cfg", 95, "寫入 grub.cfg"),
+]
+
+
+# =============================================================================
+# Pure helpers (no Tk) - unit-testable
+# =============================================================================
+def human(n):
+    n = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return ("%d %s" % (n, unit)) if unit == "B" else ("%.1f %s" % (n, unit))
+        n /= 1024.0
+
+
+def run_out(cmd):
+    try:
+        return subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True).stdout
+    except OSError:
+        return ""
+
+
+class Disk:
+    def __init__(self, node):
+        self.name = node.get("name", "")
+        self.path = node.get("path") or "/dev/" + self.name
+        self.size = int(node.get("size") or 0)
+        self.model = (node.get("model") or "").strip()
+        self.serial = (node.get("serial") or "").strip()
+        self.tran = (node.get("tran") or "").strip()
+        self.removable = str(node.get("rm")).lower() in ("1", "true")
+        self.children = node.get("children") or []
+        self.live_medium = False
+
+    def mountpoints(self):
+        found = []
+
+        def walk(n):
+            mps = n.get("mountpoints") or [n.get("mountpoint")]
+            found.extend(m for m in mps if m)
+            for c in n.get("children") or []:
+                walk(c)
+        for c in self.children:
+            walk(c)
+        return found
+
+    def partition_text(self, empty="(沒有分割區 / 空白磁碟)"):
+        lines = []
+
+        def walk(n, depth):
+            sz = human(int(n.get("size") or 0))
+            lines.append("%s%s  %s  %s  %s" % ("  " * depth, n.get("name", ""), sz,
+                                              n.get("fstype") or "-", n.get("label") or ""))
+            for c in n.get("children") or []:
+                walk(c, depth + 1)
+        for c in self.children:
+            walk(c, 0)
+        return "\n".join(lines) if lines else empty
+
+    def summary(self):
+        """One ASCII line describing what is on the disk (for the text menu)."""
+        found, count = [], [0]
+
+        def walk(n):
+            count[0] += 1
+            fs, lab = n.get("fstype"), n.get("label")
+            if fs:
+                found.append('%s "%s"' % (fs, lab) if lab else fs)
+            for c in n.get("children") or []:
+                walk(c)
+        for c in self.children:
+            walk(c)
+        if found:
+            return "contains: " + ", ".join(found)
+        if count[0]:
+            return "%d partition(s), no recognised filesystem" % count[0]
+        return "empty (no partitions)"
+
+    def is_nvme(self):
+        return self.tran == "nvme" or self.name.startswith("nvme")
+
+
+def parse_lsblk(text):
+    """lsblk -J output -> list[Disk] (whole disks only, read-only ones dropped)."""
+    try:
+        data = json.loads(text or "{}")
+    except ValueError:
+        return []
+    disks = []
+    for node in data.get("blockdevices", []):
+        if node.get("type") != "disk":
+            continue
+        if str(node.get("ro")).lower() in ("1", "true"):
+            continue
+        d = Disk(node)
+        if d.size > 0:
+            disks.append(d)
+    return disks
+
+
+def live_medium_disks():
+    """Whole-disk paths that carry the running live medium or the payload."""
+    result = set()
+    for mp in ("/run/live/medium", "/lib/live/mount/medium", "/cdrom", "/"):
+        src = run_out(["findmnt", "-no", "SOURCE", "-T", mp]).strip().split("[", 1)[0]
+        if not src.startswith("/dev/"):
+            continue
+        for line in run_out(["lsblk", "-snpo", "PATH,TYPE", src]).splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1] in ("disk", "loop"):
+                result.add(os.path.realpath(parts[0]))
+    return result
+
+
+def list_disks(show_all=False):
+    text = run_out(["lsblk", "-J", "-b", "-o",
+                    "NAME,PATH,SIZE,MODEL,SERIAL,TRAN,TYPE,RM,RO,FSTYPE,LABEL,MOUNTPOINTS"])
+    if not text:                                        # old util-linux without MOUNTPOINTS
+        text = run_out(["lsblk", "-J", "-b", "-o",
+                        "NAME,PATH,SIZE,MODEL,SERIAL,TRAN,TYPE,RM,RO,FSTYPE,LABEL,MOUNTPOINT"])
+    disks = parse_lsblk(text)
+    busy = live_medium_disks()
+    for d in disks:
+        d.live_medium = os.path.realpath(d.path) in busy
+    return [d for d in disks if show_all or d.is_nvme()]
+
+
+def mount_payload_partitions():
+    """Mount (read-only) partitions labelled PAYLOAD so their files can be offered."""
+    mounted = []
+    for label in PAYLOAD_LABELS:
+        dev = run_out(["blkid", "-L", label]).strip()
+        if not dev:
+            continue
+        mp = "/mnt/payload-" + label.lower()
+        if subprocess.run(["mountpoint", "-q", mp]).returncode != 0:
+            os.makedirs(mp, exist_ok=True)
+            if subprocess.run(["mount", "-o", "ro", dev, mp], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+                continue
+        mounted.append(mp)
+    return mounted
+
+
+def scan_payload(extra_dirs=()):
+    """-> (rootfs_list, kernel_list); each item (path, label)."""
+    roots, seen = [], set()
+    for d in list(PAYLOAD_DIRS) + list(extra_dirs):
+        if d and os.path.isdir(d) and os.path.realpath(d) not in seen:
+            seen.add(os.path.realpath(d))
+            roots.append(d)
+    rootfs, kernels = [], []
+    for base in roots:
+        for cur, dirs, files in os.walk(base):
+            depth = cur[len(base):].count(os.sep)
+            if depth >= 3:
+                dirs[:] = []
+            for f in sorted(files):
+                p = os.path.join(cur, f)
+                try:
+                    size = os.path.getsize(p)
+                except OSError:
+                    continue
+                label = "%s  (%s)" % (os.path.relpath(p, base), human(size))
+                if f.endswith(ROOTFS_SUFFIXES):
+                    rootfs.append((p, label))
+                elif f.startswith("vmlinuz") or f in ("Image", "Image.gz"):
+                    kernels.append((p, label))
+    return rootfs, kernels
+
+
+def guess_mode(rootfs_path, kernel_path):
+    """cpio.gz + vmlinuz -> ram boot; tar.gz -> persistent disk install."""
+    if rootfs_path and rootfs_path.endswith((".tar.gz", ".tgz")):
+        return "disk"
+    if rootfs_path and kernel_path:
+        return "ram"
+    return "disk"
+
+
+def nearest_kernel(rootfs_path, kernels):
+    """Prefer the kernel in the same directory as the chosen rootfs."""
+    d = os.path.dirname(rootfs_path)
+    same = [k for k, _ in kernels if os.path.dirname(k) == d]
+    if same:
+        return same[0]
+    return kernels[0][0] if kernels else ""
+
+
+def build_command(backend, opts, dry_run):
+    cmd = [sys.executable, backend,
+           "--device", opts["device"],
+           "--mode", opts["mode"],
+           "--boot-name", opts["boot_name"],
+           "--rootfs", opts["rootfs"],
+           "--yes"]
+    if opts.get("kernel"):
+        cmd += ["--kernel", opts["kernel"]]
+    if opts.get("arch") in ("x86_64", "arm64"):
+        cmd += ["--arch", opts["arch"]]
+    if opts.get("esp_size"):
+        cmd += ["--esp-size", opts["esp_size"]]
+    if opts.get("serial"):
+        cmd += ["--serial", opts["serial"]]
+    if opts.get("cmdline"):
+        cmd += ["--cmdline", opts["cmdline"]]
+    if dry_run:
+        cmd.append("--dry-run")
+    if os.geteuid() != 0:
+        cmd = ["sudo", "-n"] + cmd
+    return cmd
+
+
+def validate(opts):
+    """Return an error message or ''."""
+    if not opts.get("device"):
+        return "請先選擇目標 NVMe 硬碟。"
+    if not opts.get("rootfs") or not os.path.isfile(opts["rootfs"]):
+        return "找不到 rootfs 檔案，請選擇或瀏覽。"
+    if not opts["rootfs"].endswith(ROOTFS_SUFFIXES):
+        return "rootfs 必須是 .cpio.gz 或 .tar.gz。"
+    if opts["mode"] == "ram":
+        if not opts["rootfs"].endswith((".cpio.gz", ".gz.cpio")):
+            return "RAM 模式需要 .cpio.gz 格式的 rootfs。"
+        if not opts.get("kernel") or not os.path.isfile(opts["kernel"]):
+            return "RAM 模式必須指定 vmlinuz。"
+    if opts.get("kernel") and not os.path.isfile(opts["kernel"]):
+        return "找不到 kernel 檔案：%s" % opts["kernel"]
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", opts.get("boot_name") or ""):
+        return "開機名稱只能包含英數字、-、_。"
+    if opts.get("esp_size") and not re.fullmatch(r"\d+\s*(M|MiB|MB|G|GiB|GB|T|TiB|TB)?", opts["esp_size"]):
+        return "ESP 大小格式錯誤，例如 1GiB、8GiB、512MiB。"
+    return ""
+
+
+def load_backend(path):
+    """Import nvme_rootfs.py (for kernel_arch / elf_arch); None if impossible."""
+    if not path:
+        return None
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("nvme_rootfs_backend", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except (Exception, SystemExit):
+        return None
+
+
+def detect_arch(mod, kernel_path):
+    """'x86_64' / 'arm64' from the kernel image, or '' when unknown."""
+    if mod and kernel_path:
+        return mod.kernel_arch(kernel_path) or ""
+    return ""
+
+
+def find_backend():
+    for p in BACKEND_CANDIDATES:
+        if os.path.isfile(p):
+            return p
+    return ""

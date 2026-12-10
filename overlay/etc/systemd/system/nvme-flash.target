@@ -1,0 +1,6 @@
+[Unit]
+Description=NVMe flash (text console mode)
+Requires=basic.target
+After=basic.target
+Wants=nvme-flash-console.service
+AllowIsolate=yes

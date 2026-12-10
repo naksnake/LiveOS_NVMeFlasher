@@ -1,0 +1,13 @@
+[Unit]
+Description=NVMe flash web UI (127.0.0.1 only)
+After=local-fs.target
+
+[Service]
+Type=simple
+Environment=LANG=C.UTF-8
+ExecStart=/usr/bin/python3 /usr/local/lib/nvme-flash/nvme_flash_web.py --port 8765
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
