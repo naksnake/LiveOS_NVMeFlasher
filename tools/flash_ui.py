@@ -535,14 +535,11 @@ class UI:
                 if f == "next":
                     err = core.validate({"device": "x", "mode": st.mode, "boot_name": st.boot_name, "rootfs": st.rootfs_path,
                                          "kernel": st.kernel_path, "esp_size": st.esp})
-                    err = "" if err.startswith("請先選擇") else err
+                    err = "" if err.startswith("Please select") else err
                     if st.mode == "ram" and not st.rootfs_path.endswith((".cpio.gz", ".gz.cpio")):
                         err = "RAM boot needs a .cpio.gz rootfs - switch Mode or choose another rootfs."
                     elif st.mode == "ram" and not st.kernel_path:
                         err = "RAM boot needs a vmlinuz - go back and choose a kernel."
-                    elif err:
-                        err = {"開機名稱只能包含英數字、-、_。": "Boot entry name: letters, digits, - and _ only.",
-                               "ESP 大小格式錯誤，例如 1GiB、8GiB、512MiB。": "ESP size looks like 8GiB or 512MiB."}.get(err, err)
                     if err:
                         self.say(err)
                     else:
@@ -575,14 +572,13 @@ class UI:
         if not disks:
             self.say("The selected disks disappeared - go back and refresh.")
             return "back"
-        token = disks[0].name if len(disks) == 1 else "ERASE %d" % len(disks)
         while True:
             if self.too_small():
                 self.small_notice()
                 if self.key(500) == 27:
                     return "back"
                 continue
-            self.frame(5, "Review - everything below will be ERASED", "ENTER confirm  ESC back  (type d = dry run, nothing written)")
+            self.frame(5, "Review - everything below will be ERASED", "Starts automatically  ESC cancel")
             h, w = self.size()
             y = 3
             for d in disks[: max(1, (h - 15) // 2)]:
@@ -600,20 +596,17 @@ class UI:
             self.put(y + 3, 2, "cmdline: %s" % prev[: w - 12], self.A_OK)
             if len(disks) > 1:
                 self.put(y + 4, 2, "The %d disks are flashed one after another." % len(disks), self.A_WARN)
-            self.put(h - 6, 2, "Type  %s  and press ENTER to erase and flash:" % token, curses.A_BOLD)
-            self.scr.refresh()
-            val = self.edit(h - 5, 4, 30, "")
-            if val is None:
+            if self.missing:
+                self.say("Cannot flash: %s missing. ESC back, press i on the first screen." % ", ".join(t for t, _ in self.missing))
                 return "back"
-            val = val.strip()
-            if val == "d":
-                return "dry"
-            if val == token:
-                if self.missing:
-                    self.say("Cannot flash: %s missing. ESC back, press i on the first screen." % ", ".join(t for t, _ in self.missing))
-                    continue
-                return "go"
-            self.say("Not the right text - nothing was changed.")
+            # No typed confirmation: erase and flash starts automatically after a short countdown (ESC cancels).
+            for left in range(5, 0, -1):
+                self.put(h - 6, 2, "Erasing and flashing automatically in %d s ... press ESC to cancel." % left, curses.A_BOLD)
+                self.scr.refresh()
+                if self.key(1000) == 27:
+                    return "back"
+                self.put(h - 6, 2, " " * (w - 4))
+            return "go"
 
     # ---------------------------------------------------------------- flashing
     def screen_flash(self, dry):

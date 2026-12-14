@@ -23,27 +23,27 @@ ROOTFS_SUFFIXES = (".cpio.gz", ".gz.cpio", ".tar.gz", ".tgz")
 
 # (substring of a backend "==> " line, progress %, label) in the order the backend prints them
 STAGES_DISK = [
-    ("Releasing anything", 4, "釋放磁碟占用"),
-    ("Wiping signatures", 8, "清除舊資料 / 建立 GPT"),
-    ("Formatting", 14, "格式化分割區"),
-    ("Mounting root", 18, "掛載 root"),
-    ("Extracting", 22, "解開 rootfs（最久，請耐心等待）"),
-    ("Mounting ESP", 72, "掛載 ESP"),
-    ("Locating kernel", 76, "尋找 kernel"),
-    ("Writing /etc/fstab", 80, "寫入 fstab"),
-    ("Installing GRUB", 84, "安裝 GRUB"),
-    ("Writing /boot/grub/grub.cfg", 88, "寫入 grub.cfg"),
-    ("Finalizing bootloader", 92, "chroot 內完成 bootloader"),
-    ("Result", 98, "收尾"),
+    ("Releasing anything", 4, "Releasing disk usage"),
+    ("Wiping signatures", 8, "Wiping old data / creating GPT"),
+    ("Formatting", 14, "Formatting partitions"),
+    ("Mounting root", 18, "Mounting root"),
+    ("Extracting", 22, "Extracting rootfs (slowest, please wait)"),
+    ("Mounting ESP", 72, "Mounting ESP"),
+    ("Locating kernel", 76, "Locating kernel"),
+    ("Writing /etc/fstab", 80, "Writing fstab"),
+    ("Installing GRUB", 84, "Installing GRUB"),
+    ("Writing /boot/grub/grub.cfg", 88, "Writing grub.cfg"),
+    ("Finalizing bootloader", 92, "Finalizing bootloader in chroot"),
+    ("Result", 98, "Wrapping up"),
 ]
 STAGES_RAM = [
-    ("Releasing anything", 5, "釋放磁碟占用"),
-    ("Wiping signatures", 10, "清除舊資料 / 建立 GPT"),
-    ("Formatting", 20, "格式化分割區"),
-    ("Mounting ESP", 30, "掛載 ESP"),
-    ("Installing GRUB", 40, "安裝 GRUB"),
-    ("Copying kernel and initramfs", 55, "複製 vmlinuz + rootfs 到 ESP（最久）"),
-    ("Writing grub.cfg", 95, "寫入 grub.cfg"),
+    ("Releasing anything", 5, "Releasing disk usage"),
+    ("Wiping signatures", 10, "Wiping old data / creating GPT"),
+    ("Formatting", 20, "Formatting partitions"),
+    ("Mounting ESP", 30, "Mounting ESP"),
+    ("Installing GRUB", 40, "Installing GRUB"),
+    ("Copying kernel and initramfs", 55, "Copying vmlinuz + rootfs to ESP (slowest)"),
+    ("Writing grub.cfg", 95, "Writing grub.cfg"),
 ]
 
 
@@ -90,7 +90,7 @@ class Disk:
             walk(c)
         return found
 
-    def partition_text(self, empty="(沒有分割區 / 空白磁碟)"):
+    def partition_text(self, empty="(no partitions / blank disk)"):
         lines = []
 
         def walk(n, depth):
@@ -260,22 +260,22 @@ def build_command(backend, opts, dry_run):
 def validate(opts):
     """Return an error message or ''."""
     if not opts.get("device"):
-        return "請先選擇目標 NVMe 硬碟。"
+        return "Please select a target NVMe disk first."
     if not opts.get("rootfs") or not os.path.isfile(opts["rootfs"]):
-        return "找不到 rootfs 檔案，請選擇或瀏覽。"
+        return "rootfs file not found; please choose or browse."
     if not opts["rootfs"].endswith(ROOTFS_SUFFIXES):
-        return "rootfs 必須是 .cpio.gz 或 .tar.gz。"
+        return "rootfs must be .cpio.gz or .tar.gz."
     if opts["mode"] == "ram":
         if not opts["rootfs"].endswith((".cpio.gz", ".gz.cpio")):
-            return "RAM 模式需要 .cpio.gz 格式的 rootfs。"
+            return "RAM mode needs a .cpio.gz rootfs."
         if not opts.get("kernel") or not os.path.isfile(opts["kernel"]):
-            return "RAM 模式必須指定 vmlinuz。"
+            return "RAM mode requires a vmlinuz."
     if opts.get("kernel") and not os.path.isfile(opts["kernel"]):
-        return "找不到 kernel 檔案：%s" % opts["kernel"]
+        return "Kernel file not found: %s" % opts["kernel"]
     if not re.fullmatch(r"[A-Za-z0-9_-]+", opts.get("boot_name") or ""):
-        return "開機名稱只能包含英數字、-、_。"
+        return "Boot entry name: letters, digits, - and _ only."
     if opts.get("esp_size") and not re.fullmatch(r"\d+\s*(M|MiB|MB|G|GiB|GB|T|TiB|TB)?", opts["esp_size"]):
-        return "ESP 大小格式錯誤，例如 1GiB、8GiB、512MiB。"
+        return "ESP size looks like 8GiB or 512MiB."
     return ""
 
 
