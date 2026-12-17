@@ -577,13 +577,36 @@ class Flasher:
                 die("cpio.gz is >= 4 GiB, too big for FAT32. Rebuild smaller (FIRMWARE_MODE=gpunic, SLIM_TOOLS=1) or use MODE disk")
 
     def check_squashfs(self):
+        """Validate the image BEFORE the disk is touched: superblock vs file size, then unsquashfs -s."""
+        import struct
+        self.squash_args = []
         try:
+            size = os.path.getsize(self.rootfs)
             with open(self.rootfs, "rb") as f:
-                magic = f.read(4)
+                sb = f.read(96)
         except OSError as e:
             die("cannot read %s (%s)" % (self.rootfs_name, e))
-        if magic != b"hsqs":
+        if sb[:4] != b"hsqs":
             die("%s is not a squashfs image (bad magic)" % self.rootfs_name)
+        major, = struct.unpack_from("<H", sb, 28)
+        used, = struct.unpack_from("<Q", sb, 40)
+        info("squashfs v%d, %d bytes in file, superblock says %d bytes used" % (major, size, used))
+        if used > size:
+            die("%s is truncated: the file is %d bytes but the image needs %d. Re-copy it (and re-build the ISO / "
+                "check the USB stick); nothing was written." % (self.rootfs_name, size, used))
+        if which("unsquashfs"):
+            cp = subprocess.run(["unsquashfs", "-s", self.rootfs], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            if cp.returncode != 0:
+                cp2 = subprocess.run(["unsquashfs", "-s", "-no-xattrs", self.rootfs], stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                if cp2.returncode == 0:
+                    info("WARNING: unsquashfs cannot read the xattr table (%s)" % (cp.stdout.strip().splitlines() or ["?"])[-1])
+                    info("WARNING: extracting WITHOUT xattrs (file capabilities / SELinux labels are lost)")
+                    self.squash_args = ["-no-xattrs"]
+                else:
+                    die("unsquashfs cannot read %s: %s. The image is damaged or was made by an incompatible "
+                        "mksquashfs; nothing was written." % (self.rootfs_name, (cp.stdout.strip().splitlines() or ["?"])[-1]))
 
     def check_archive_content(self):
         """Suffix must match the gzip payload: newc cpio '070701', tar 'ustar'@257."""
@@ -753,7 +776,7 @@ class Flasher:
     def extract(self):
         if self.rootfs_type == "squash":
             # -f: write into the existing (empty) mount point, -n: no progress bar noise, xattrs are kept by default
-            rc = subprocess.call(["unsquashfs", "-f", "-n", "-d", ROOT_MNT, self.rootfs], stdin=subprocess.DEVNULL)
+            rc = subprocess.call(["unsquashfs", "-f", "-n"] + getattr(self, "squash_args", []) + ["-d", ROOT_MNT, self.rootfs], stdin=subprocess.DEVNULL)
             if rc != 0:
                 die("unsquashfs failed (exit %d) for %s" % (rc, self.rootfs_name))
             os.sync()
