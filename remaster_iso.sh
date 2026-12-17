@@ -178,14 +178,19 @@ if [ -n "$extra_debs" ]; then
         echo "==> unpacking $(basename "$d")"
         dpkg-deb -x "$d" "$tree"
     done
-    # make sure what was unpacked really provides the tools the flasher needs
-    for chk in "grub2-common:usr/sbin/grub-install" "parted:usr/sbin/parted" "dosfstools:usr/sbin/mkfs.fat" \
-               "gdisk:usr/sbin/sgdisk" "cpio:usr/bin/cpio" "pigz:usr/bin/pigz" "psmisc:usr/bin/fuser" "zstd:usr/bin/zstd" \
-               "efibootmgr:usr/sbin/efibootmgr" "squashfs-tools:usr/bin/unsquashfs"; do
-        pk="${chk%%:*}"; f="${chk#*:}"
-        if ls "$extra_debs"/"$pk"_*.deb >/dev/null 2>&1; then
-            [ -e "$tree/$f" ] || [ -e "$tree/${f#usr/}" ] || die "$pk .deb was given but $f did not appear in the layer"
-        fi
+    # make sure what was unpacked really provides the tools the flasher needs. The path differs between
+    # releases (sbin was merged into bin), so look for the command name in all four places, and only for
+    # commands the .deb really contains.
+    for chk in "grub2-common:grub-install" "parted:parted" "dosfstools:mkfs.fat" "gdisk:sgdisk" "cpio:cpio" \
+               "pigz:pigz" "psmisc:fuser" "zstd:zstd" "efibootmgr:efibootmgr" "squashfs-tools:unsquashfs"; do
+        pk="${chk%%:*}"; cmd="${chk#*:}"
+        for deb in "$extra_debs"/"$pk"_*.deb; do
+            [ -e "$deb" ] || continue
+            dpkg-deb -c "$deb" | grep -Eq "(^|[ ./])(usr/)?s?bin/$cmd( |$)" || continue
+            found=0
+            for dd in usr/bin usr/sbin bin sbin; do [ -e "$tree/$dd/$cmd" ] && found=1; done
+            [ "$found" -eq 1 ] || die "$pk .deb contains $cmd but it did not appear in the layer"
+        done
     done
     ls "$extra_debs"/grub-efi-*-bin_*.deb >/dev/null 2>&1 && { ls -d "$tree"/usr/lib/grub/*-efi >/dev/null 2>&1 || die "grub-efi-*-bin .deb given but no /usr/lib/grub/<arch>-efi in the layer"; }
     # Ubuntu is merged-/usr: /bin /sbin /lib* are symlinks. A real directory of that name in our layer would
