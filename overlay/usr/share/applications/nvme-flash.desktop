@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=NVMe Flash 燒錄工具
+Name=NVMe Flash Tool
 Comment=Flash rootfs and kernel to NVMe
 Exec=/usr/local/lib/nvme-flash/open-ui.sh
 Icon=drive-harddisk

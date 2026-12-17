@@ -3,7 +3,7 @@
 flash_ui.py - full-screen text UI for the NVMe flasher (curses, ASCII only, 80x24 minimum).
 
   1 Disks    SPACE selects one or more NVMe disks (live medium cannot be selected)
-  2 Rootfs   pick *.cpio.gz / *.tar.gz
+  2 Rootfs   pick *.cpio.gz / *.tar.gz / *.squashfs (+ vmlinuz and initrd)
   3 Kernel   pick vmlinuz
   4 Options  mode, boot entry name, serial console, extra kernel arguments (default editable)
   5 Review   type the confirmation, then flash - one disk after another
@@ -33,8 +33,7 @@ DEFAULT_SERIAL = {"x86_64": "ttyS0,115200", "arm64": "ttyAMA0,115200"}
 
 
 # what nvme_rootfs.py needs, and the Debian/Ubuntu package that provides it
-TOOL_PKGS = [("parted", "parted"), ("mkfs.vfat", "dosfstools"), ("mkfs.ext4", "e2fsprogs"),
-             ("grub-install", "grub2-common"), ("blkid", "util-linux"), ("wipefs", "util-linux"), ("lsblk", "util-linux")]
+TOOL_PKGS = core.REQUIRED_TOOLS
 
 
 def missing_tools(arch=None):
@@ -47,7 +46,7 @@ def missing_tools(arch=None):
 
 
 def apt_packages(missing):
-    pk = {p for _, p in missing}
+    pk = {p for _, p in missing} | {p for _, p in core.missing_tool_list(core.RECOMMENDED_TOOLS)}
     if any(p in ("grub2-common",) or p.startswith("grub-efi") for p in pk):
         pk |= {"grub2-common", "grub-common"}
     return sorted(pk)
@@ -79,8 +78,12 @@ def console_args(serial, arch):
     return "console=tty1" + (" console=%sn8" % serial if serial else "")
 
 
-def preview_cmdline(mode, serial, extra, arch):
+def preview_cmdline(mode, serial, extra, arch, squash=False):
     cons = console_args(serial, arch)
+    if mode == "ram" and squash:
+        return ("boot=casper|live|dracut + toram (auto-detected from the initrd) %s %s" % (cons, extra)).strip()
+    if mode == "live":
+        return ("boot=casper|live|dracut (auto-detected from the initrd) %s %s" % (cons, extra)).strip()
     if mode == "ram":
         return ("rw init_on_alloc=0 rdinit=/init %s %s" % (cons, extra)).strip()
     return ("root=PARTUUID=<auto> ro %s %s" % (cons, extra)).strip()
@@ -94,6 +97,7 @@ class State:
         self.rootfs, self.kernels = [], []
         self.rootfs_path = ""
         self.kernel_path = ""
+        self.initrds, self.initrd_path = [], ""
         self.mode = "ram"
         self.boot_name = "ubuntu"
         self.serial = "auto"
@@ -109,6 +113,7 @@ class UI:
         self.st = State()
         self.msg = ("", 0)
         self.missing = missing_tools()
+        self.diag = []
         curses.curs_set(0)
         scr.keypad(True)
         self.colors = curses.has_colors()
@@ -180,12 +185,21 @@ class UI:
         if text and time.time() - ts < 6:
             self.put(h - 2, 1, text, self.A_WARN)
         elif self.missing and step in (1, 5):
-            self.put(h - 2, 1, ("Missing: %s. Press i to install (apt, needs network)" % ", ".join(t for t, _ in self.missing))[: w - 3], self.A_ERR)
+            self.put(h - 2, 1, ("Missing: %s. Press i to install (.deb files in payload/debs, else apt with network)" % ", ".join(t for t, _ in self.missing))[: w - 3], self.A_ERR)
         self.fill(h - 1, self.A_KEY)
         self.put(h - 1, 1, keys, self.A_KEY)
 
     def run_apt(self, pkgs):
         """Install packages with apt on the plain terminal; returns the exit code."""
+        debs = core.find_payload_debs()
+        if debs:
+            print("Installing %d .deb file(s) found in the payload (offline):" % len(debs))
+            for d in debs:
+                print("  " + d)
+            rc = subprocess.call(["dpkg", "-i"] + debs)
+            if not missing_tools():
+                return 0
+            print("dpkg finished (exit %d) but tools are still missing - trying apt..." % rc)
         return subprocess.call("apt-get update && apt-get install -y --no-install-recommends " + " ".join(pkgs), shell=True)
 
     def install_missing(self):
@@ -299,7 +313,9 @@ class UI:
             visible = max(1, avail // per)
             first = max(0, min(cursor - visible + 1, len(rows) - visible)) if cursor >= visible else 0
             if not rows:
-                self.put(top + 1, 3, "(nothing found)", self.A_DIM)
+                self.put(top + 1, 3, "(nothing found)  searched:", self.A_DIM)
+                for n, line in enumerate(self.diag[: max(0, avail - 3)]):
+                    self.put(top + 2 + n, 5, line[: w - 7], self.A_DIM)
             for i in range(first, min(len(rows), first + visible)):
                 y = top + (i - first) * per
                 line1, line2 = rows[i]
@@ -405,14 +421,17 @@ class UI:
                     return "next"
 
     def scan_payload(self):
-        self.st.rootfs, self.st.kernels = plain.scan()
+        extra = core.mount_payload_partitions()
+        self.st.rootfs, self.st.kernels, self.st.initrds = core.scan_payload(extra, initrds=True)
+        self.diag = core.payload_diagnostics(extra)
 
     def screen_rootfs(self):
         st = self.st
         self.scan_payload()
         rows = []
         for p, label in st.rootfs:
-            hint = "RAM boot (cpio.gz)" if p.endswith((".cpio.gz", ".gz.cpio")) else "disk install (tar.gz)"
+            hint = ("disk install (squashfs)" if p.endswith(core.SQUASH_SUFFIXES) else
+                    "RAM boot (cpio.gz)" if p.endswith((".cpio.gz", ".gz.cpio")) else "disk install (tar.gz)")
             rows.append((label, hint))
         cur = next((i for i, (p, _) in enumerate(st.rootfs) if p == st.rootfs_path), 0)
         marked = {cur} if st.rootfs and st.rootfs_path else set()
@@ -429,6 +448,7 @@ class UI:
                 if st.rootfs[cur][0] != st.rootfs_path:
                     st.rootfs_path = st.rootfs[cur][0]
                     st.kernel_path = ""
+                    st.initrd_path = ""
                     st.cmdline_touched = False
                 marked = {cur}
                 if act == "enter":
@@ -467,7 +487,35 @@ class UI:
                 st.kernel_path = path
                 marked = {cur}
                 if act == "enter":
+                    if st.rootfs_path.endswith(core.SQUASH_SUFFIXES):
+                        if self.screen_initrd() == "back":
+                            continue
                     return "next"
+
+    def screen_initrd(self):
+        """A squashfs has no kernel/initrd of its own: choose the initrd that goes with it."""
+        st = self.st
+        rows = [("none - kernel only (or the initrd inside the rootfs)", "")] + [(label, "") for _, label in st.initrds]
+        if not st.initrd_path or not any(p == st.initrd_path for p, _ in st.initrds):
+            st.initrd_path = core.nearest_initrd(st.rootfs_path, st.kernel_path, st.initrds)
+        cur = next((i for i, (p, _) in enumerate(st.initrds, 1) if p == st.initrd_path), 0)
+        marked = {cur}
+        while True:
+            act, cur = self.choose_list(3, "Choose the initrd for %s   (%d found)" % (os.path.basename(st.rootfs_path), len(st.initrds)),
+                                        "ENTER/SPACE choose  ESC back", rows, cur, marked)
+            if act == "back":
+                return "back"
+            if act in ("enter", "space"):
+                st.initrd_path = "" if cur == 0 else st.initrds[cur - 1][0]
+                marked = {cur}
+                if act == "enter":
+                    return "next"
+
+    def next_mode(self):
+        st = self.st
+        if st.rootfs_path.endswith(core.SQUASH_SUFFIXES):
+            return {"disk": "ram", "ram": "live"}.get(st.mode, "disk")   # squashfs: disk -> RAM (toram) -> live
+        return "disk" if st.mode == "ram" else "ram"
 
     def karch(self):
         return (plain.kernel_arch(self.st.kernel_path) if self.st.kernel_path else "") or plain.HOST_ARCH
@@ -494,7 +542,8 @@ class UI:
             y = 4
             lab = {"mode": "Mode", "name": "Boot entry name", "serial": "Serial console", "extra": "Extra kernel args", "esp": "ESP size"}
             vals = {
-                "mode": ("(*) RAM boot    ( ) Disk install" if st.mode == "ram" else "( ) RAM boot    (*) Disk install"),
+                "mode": " ".join("(%s) %s" % ("*" if st.mode == m else " ", n)
+                                 for m, n in (("ram", "RAM boot"), ("disk", "Disk install"), ("live", "Live squashfs"))),
                 "name": st.boot_name,
                 "serial": st.serial,
                 "extra": st.extra,
@@ -507,13 +556,13 @@ class UI:
                 at = self.A_SEL if cur == i else 0
                 self.put(y + i * 2, 1, ("> " if cur == i else "  ") + "%-18s" % lab[f], curses.A_BOLD)
                 self.put(y + i * 2, 22, (vals[f] or "").ljust(w - 24)[:w - 24], at if cur == i else self.A_DIM if not vals[f] else 0)
-            hints = {"mode": "SPACE switches RAM boot / Disk install (cpio.gz = RAM, tar.gz = Disk).",
+            hints = {"mode": "SPACE switches mode (cpio.gz = RAM / Disk, tar.gz = Disk, squashfs = Disk / RAM / Live).",
                      "name": "Name of the boot entry (letters, digits, - and _).",
                      "serial": "auto | none | ttyS0,115200 | ttyAMA0,115200   (serial / SOL console)",
                      "extra": "Added to the kernel command line (default: cmdline.txt in the payload).",
                      "esp": "Blank = automatic. Example: 8GiB.", "next": ""}
             self.put(y + 10, 3, hints[fields[cur]], self.A_DIM)
-            prev = preview_cmdline(st.mode, st.serial, st.extra, self.karch())
+            prev = preview_cmdline(st.mode, st.serial, st.extra, self.karch(), st.rootfs_path.endswith(core.SQUASH_SUFFIXES))
             self.put(h - 8, 1, "Kernel command line that will be written:", curses.A_BOLD)
             for n, chunk in enumerate([prev[i:i + w - 6] for i in range(0, len(prev), w - 6)][:3]):
                 self.put(h - 7 + n, 3, chunk, self.A_OK)
@@ -529,26 +578,26 @@ class UI:
             elif k == 27:
                 return "back"
             elif k == ord(" ") and f == "mode":
-                st.mode = "disk" if st.mode == "ram" else "ram"
+                st.mode = self.next_mode()
                 st.cmdline_touched = True
             elif k in (10, 13, curses.KEY_ENTER):
                 if f == "next":
                     err = core.validate({"device": "x", "mode": st.mode, "boot_name": st.boot_name, "rootfs": st.rootfs_path,
                                          "kernel": st.kernel_path, "esp_size": st.esp})
-                    err = "" if err.startswith("請先選擇") else err
-                    if st.mode == "ram" and not st.rootfs_path.endswith((".cpio.gz", ".gz.cpio")):
+                    err = "" if err.startswith("Please select") else err
+                    is_sq = st.rootfs_path.endswith(core.SQUASH_SUFFIXES)
+                    if (st.mode == "live" or (st.mode == "ram" and is_sq)) and not st.initrd_path:
+                        err = "Live boot needs an initrd next to the squashfs / kernel."
+                    elif st.mode == "ram" and not is_sq and not st.rootfs_path.endswith((".cpio.gz", ".gz.cpio")):
                         err = "RAM boot needs a .cpio.gz rootfs - switch Mode or choose another rootfs."
                     elif st.mode == "ram" and not st.kernel_path:
                         err = "RAM boot needs a vmlinuz - go back and choose a kernel."
-                    elif err:
-                        err = {"開機名稱只能包含英數字、-、_。": "Boot entry name: letters, digits, - and _ only.",
-                               "ESP 大小格式錯誤，例如 1GiB、8GiB、512MiB。": "ESP size looks like 8GiB or 512MiB."}.get(err, err)
                     if err:
                         self.say(err)
                     else:
                         return "next"
                 elif f == "mode":
-                    st.mode = "disk" if st.mode == "ram" else "ram"
+                    st.mode = self.next_mode()
                     st.cmdline_touched = True
                 else:
                     cur_val = {"name": st.boot_name, "serial": st.serial, "extra": st.extra, "esp": st.esp}[f]
@@ -575,14 +624,13 @@ class UI:
         if not disks:
             self.say("The selected disks disappeared - go back and refresh.")
             return "back"
-        token = disks[0].name if len(disks) == 1 else "ERASE %d" % len(disks)
         while True:
             if self.too_small():
                 self.small_notice()
                 if self.key(500) == 27:
                     return "back"
                 continue
-            self.frame(5, "Review - everything below will be ERASED", "ENTER confirm  ESC back  (type d = dry run, nothing written)")
+            self.frame(5, "Review - everything below will be ERASED", "Starts automatically  ESC cancel")
             h, w = self.size()
             y = 3
             for d in disks[: max(1, (h - 15) // 2)]:
@@ -594,26 +642,24 @@ class UI:
                 y += 1
             y = max(y + 1, h - 13)
             self.put(y, 2, "rootfs : %s" % os.path.basename(st.rootfs_path))
-            self.put(y + 1, 2, "kernel : %s" % (os.path.basename(st.kernel_path) if st.kernel_path else "(inside the rootfs)"))
-            self.put(y + 2, 2, "mode   : %s     boot entry: %s" % ("RAM boot" if st.mode == "ram" else "Disk install", st.boot_name))
-            prev = preview_cmdline(st.mode, st.serial, st.extra, self.karch())
+            self.put(y + 1, 2, "kernel : %s%s" % (os.path.basename(st.kernel_path) if st.kernel_path else "(inside the rootfs)",
+                                                  ("     initrd: %s" % (os.path.basename(st.initrd_path) or "-")) if st.rootfs_path.endswith(core.SQUASH_SUFFIXES) else ""))
+            self.put(y + 2, 2, "mode   : %s     boot entry: %s" % ({"ram": "RAM boot", "live": "Live squashfs"}.get(st.mode, "Disk install"), st.boot_name))
+            prev = preview_cmdline(st.mode, st.serial, st.extra, self.karch(), st.rootfs_path.endswith(core.SQUASH_SUFFIXES))
             self.put(y + 3, 2, "cmdline: %s" % prev[: w - 12], self.A_OK)
             if len(disks) > 1:
                 self.put(y + 4, 2, "The %d disks are flashed one after another." % len(disks), self.A_WARN)
-            self.put(h - 6, 2, "Type  %s  and press ENTER to erase and flash:" % token, curses.A_BOLD)
-            self.scr.refresh()
-            val = self.edit(h - 5, 4, 30, "")
-            if val is None:
+            if self.missing:
+                self.say("Cannot flash: %s missing. ESC back, press i on the first screen." % ", ".join(t for t, _ in self.missing))
                 return "back"
-            val = val.strip()
-            if val == "d":
-                return "dry"
-            if val == token:
-                if self.missing:
-                    self.say("Cannot flash: %s missing. ESC back, press i on the first screen." % ", ".join(t for t, _ in self.missing))
-                    continue
-                return "go"
-            self.say("Not the right text - nothing was changed.")
+            # No typed confirmation: erase and flash starts automatically after a short countdown (ESC cancels).
+            for left in range(5, 0, -1):
+                self.put(h - 6, 2, "Erasing and flashing automatically in %d s ... press ESC to cancel." % left, curses.A_BOLD)
+                self.scr.refresh()
+                if self.key(1000) == 27:
+                    return "back"
+                self.put(h - 6, 2, " " * (w - 4))
+            return "go"
 
     # ---------------------------------------------------------------- flashing
     def screen_flash(self, dry):
@@ -621,8 +667,9 @@ class UI:
         disks = self.chosen_disks()
         st.results = []
         opts_base = {"mode": st.mode, "boot_name": st.boot_name, "rootfs": st.rootfs_path, "kernel": st.kernel_path,
-                     "arch": "auto", "esp_size": st.esp, "serial": st.serial, "cmdline": st.extra}
-        stages = core.STAGES_RAM if st.mode == "ram" else core.STAGES_DISK
+                     "arch": "auto", "esp_size": st.esp, "serial": st.serial, "cmdline": st.extra,
+                     "initrd": st.initrd_path if st.rootfs_path.endswith(core.SQUASH_SUFFIXES) else ""}
+        stages = core.stages_for(st.mode, st.rootfs_path)
         total = len(disks)
         aborted = False
 
@@ -657,7 +704,7 @@ class UI:
 
             def worker(opts=opts, lines=lines, state=state):
                 try:
-                    if i == 0 and not dry:
+                    if i == 0 and not dry and not opts["rootfs"].endswith(core.SQUASH_SUFFIXES):
                         lines.append("==> checking gzip integrity of %s" % os.path.basename(opts["rootfs"]))
                         tool = "pigz" if shutil.which("pigz") else "gzip"
                         if subprocess.call([tool, "-t", opts["rootfs"]]) != 0:

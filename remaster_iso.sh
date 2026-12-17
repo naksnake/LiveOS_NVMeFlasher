@@ -178,6 +178,21 @@ if [ -n "$extra_debs" ]; then
         echo "==> unpacking $(basename "$d")"
         dpkg-deb -x "$d" "$tree"
     done
+    # make sure what was unpacked really provides the tools the flasher needs. The path differs between
+    # releases (sbin was merged into bin), so look for the command name in all four places, and only for
+    # commands the .deb really contains.
+    for chk in "grub2-common:grub-install" "parted:parted" "dosfstools:mkfs.fat" "gdisk:sgdisk" "cpio:cpio" \
+               "pigz:pigz" "psmisc:fuser" "zstd:zstd" "efibootmgr:efibootmgr" "squashfs-tools:unsquashfs"; do
+        pk="${chk%%:*}"; cmd="${chk#*:}"
+        for deb in "$extra_debs"/"$pk"_*.deb; do
+            [ -e "$deb" ] || continue
+            dpkg-deb -c "$deb" | grep -Eq "(^|[ ./])(usr/)?s?bin/$cmd( |$)" || continue
+            found=0
+            for dd in usr/bin usr/sbin bin sbin; do [ -e "$tree/$dd/$cmd" ] && found=1; done
+            [ "$found" -eq 1 ] || die "$pk .deb contains $cmd but it did not appear in the layer"
+        done
+    done
+    ls "$extra_debs"/grub-efi-*-bin_*.deb >/dev/null 2>&1 && { ls -d "$tree"/usr/lib/grub/*-efi >/dev/null 2>&1 || die "grub-efi-*-bin .deb given but no /usr/lib/grub/<arch>-efi in the layer"; }
     # Ubuntu is merged-/usr: /bin /sbin /lib* are symlinks. A real directory of that name in our layer would
     # REPLACE the symlink in the overlay and hide the whole system, so move everything under /usr.
     for d in bin sbin lib lib32 lib64 libx32; do
@@ -204,6 +219,19 @@ fi
 for f in "${rootfs_files[@]}" "${kernel_files[@]}"; do
     pmaps+=(-map "$f" "/payload/$(basename "$f")")
 done
+# SHA256SUMS inside the ISO: the flasher verifies every file against it before the disk is wiped, so a
+# payload that was damaged on the USB stick can never reach the NVMe. A SHA256SUMS you supply is kept.
+if [ -z "$payload" ] || [ ! -e "$payload/SHA256SUMS" ]; then
+    echo "==> Writing /payload/SHA256SUMS"
+    : > "$tmp/SHA256SUMS"
+    if [ -n "$payload" ]; then
+        (cd "$payload" && find . -type f -print0 | sort -z | xargs -0 -r sha256sum | sed 's#  \./#  #') >> "$tmp/SHA256SUMS"
+    fi
+    for f in "${rootfs_files[@]}" "${kernel_files[@]}"; do
+        (cd "$(dirname "$f")" && sha256sum "$(basename "$f")") >> "$tmp/SHA256SUMS"
+    done
+    pmaps+=(-map "$tmp/SHA256SUMS" /payload/SHA256SUMS)
+fi
 if [ -n "$default_cmdline" ]; then
     printf '%s\n' "$default_cmdline" > "$tmp/cmdline.txt"
     pmaps+=(-map "$tmp/cmdline.txt" /payload/cmdline.txt)
@@ -264,6 +292,31 @@ fi
 if [ "$mode" != "none" ]; then
     n="$(xo -osirrox on -indev "$out" -extract /boot/grub/grub.cfg "$tmp/check.cfg" >/dev/null; grep -c "layerfs-path=$new_layer" "$tmp/check.cfg" || true)"
     echo "  OK: grub.cfg now references the new layer in $n place(s)"
+fi
+# every payload file must read back from the finished ISO byte for byte (catches truncated / altered copies)
+pfail=0
+payload_src=()
+if [ -n "$payload" ]; then
+    pabs="$(cd "$payload" && pwd)"
+    while IFS= read -r -d '' f; do rel="${f#./}"; payload_src+=("$pabs/$rel|/payload/$rel"); done < <(cd "$payload" && find . -type f -print0)
+fi
+for f in "${rootfs_files[@]}" "${kernel_files[@]}"; do payload_src+=("$f|/payload/$(basename "$f")"); done
+for pair in "${payload_src[@]}"; do
+    src="${pair%%|*}"; dst="${pair#*|}"
+    rm -f "$tmp/readback"
+    xo -osirrox on -indev "$out" -extract "$dst" "$tmp/readback" >/dev/null || true
+    if [ ! -f "$tmp/readback" ]; then
+        echo "  FAIL: $dst could not be found in the ISO (path problem or no space left in $tmp)"; pfail=1
+    elif cmp -s "$src" "$tmp/readback"; then
+        echo "  OK: $dst identical to the source ($(du -h "$src" | cut -f1))"
+    else
+        echo "  FAIL: $dst in the ISO differs from $src (corrupt or truncated)"; pfail=1
+    fi
+    rm -f "$tmp/readback"
+done
+if [ "$pfail" -ne 0 ]; then
+    rm -f "$out"
+    die "verification failed: the ISO was deleted so a damaged image is never written to a USB stick. Free disk space (tmp) and retry."
 fi
 [ "$fail" -eq 0 ] || echo "  >>> something above needs attention - test in a VM before writing a USB stick"
 

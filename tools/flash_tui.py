@@ -89,31 +89,13 @@ def kernel_arch(path):
 
 
 def power(action):
-    os.sync()
     out("%s ..." % ("Rebooting" if action == "reboot" else "Powering off"))
-    time.sleep(1)
-    if shutil.which("systemctl") and subprocess.call(["systemctl", action]) == 0:
-        time.sleep(60)
-        return
-    subprocess.call([action, "-f"])
-    time.sleep(30)
+    core.power_now(action)
 
 
 def force_reboot():
-    """Reboot immediately: sync, then systemd's forced reboot, then reboot -f, then SysRq. Does not return on success."""
-    os.sync()
-    if os.environ.get("NVME_NO_POWER") == "1":          # tests / demo: never really reboot
-        return
-    for cmd in (["systemctl", "--force", "reboot"], ["reboot", "-f"]):
-        if shutil.which(cmd[0]):
-            subprocess.call(cmd)
-            time.sleep(20)
-    try:
-        with open("/proc/sysrq-trigger", "w") as f:       # last resort: immediate reboot
-            f.write("b")
-    except OSError:
-        pass
-    time.sleep(60)
+    """Reboot immediately (boot-menu path). Does not return on success."""
+    core.power_now("reboot", graceful=False)
 
 
 def acquire_lock():
@@ -340,7 +322,12 @@ def auto_flash(cfg):
     mode = cfg.get("mode") or core.guess_mode(rootfs_path, kernel_path)
     opts = {"device": dev, "mode": mode, "boot_name": cfg.get("boot_name", "ubuntu"), "rootfs": rootfs_path,
             "kernel": kernel_path, "arch": "auto", "esp_size": cfg.get("esp_size", ""),
-            "serial": cfg.get("serial", "auto"), "cmdline": ""}
+            "serial": cfg.get("serial", "auto"), "cmdline": "",
+            "initrd": ""}
+    if rootfs_path.endswith(core.SQUASH_SUFFIXES):
+        inits = core.scan_payload(core.mount_payload_partitions(), initrds=True)[2]
+        opts["initrd"] = (pick_named(inits, cfg["initrd"]) if cfg.get("initrd") else
+                          core.nearest_initrd(rootfs_path, kernel_path, inits)) or core.find_initrd(rootfs_path, kernel_path)
     err = core.validate(opts)
     if err:
         out("auto: %s - falling back to the menu." % err)

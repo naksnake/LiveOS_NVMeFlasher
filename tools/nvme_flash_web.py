@@ -34,8 +34,8 @@ import nvme_flash_core as core  # noqa: E402
 
 TOKEN = secrets.token_urlsafe(24)
 PORT = 8765
-REQUIRED_TOOLS = ("parted", "mkfs.vfat", "mkfs.ext4", "grub-install", "blkid", "wipefs", "lsblk")
-OPTIONAL_TOOLS = ("cpio", "pigz", "sgdisk", "efibootmgr")
+REQUIRED_TOOLS = tuple(t for t, _ in core.REQUIRED_TOOLS)
+OPTIONAL_TOOLS = tuple(t for t, _ in core.RECOMMENDED_TOOLS)
 
 
 # =============================================================================
@@ -51,7 +51,7 @@ class Job:
         self.running = False
         self.rc = None
         self.pct = 0
-        self.stage = "待命"
+        self.stage = "Idle"
         self.t0 = 0.0
         self.t1 = 0.0
         self.proc = None
@@ -85,12 +85,12 @@ BACKEND_MOD = core.load_backend(BACKEND)
 
 def run_job(opts, dry, verify):
     try:
-        if verify and not dry:
-            JOB.add("==> 驗證 rootfs gzip 完整性\n")
+        if verify and not dry and not opts["rootfs"].endswith(core.SQUASH_SUFFIXES):
+            JOB.add("==> Verifying rootfs gzip integrity\n")
             tool = "pigz" if shutil.which("pigz") else "gzip"
             rc = subprocess.run([tool, "-t", opts["rootfs"]], stdin=subprocess.DEVNULL).returncode
             if rc != 0:
-                JOB.error = "rootfs 檔案損毀（gzip -t 失敗），已中止，磁碟未被修改。"
+                JOB.error = "rootfs file is corrupt (gzip -t failed). Aborted; the disk was not modified."
                 JOB.add("ERROR: " + JOB.error + "\n")
                 JOB.rc = 1
                 return
@@ -104,11 +104,11 @@ def run_job(opts, dry, verify):
             JOB.add(line)
         JOB.rc = proc.wait()
         if JOB.rc == 0:
-            JOB.pct, JOB.stage = 100, ("預演完成" if dry else "完成")
+            JOB.pct, JOB.stage = 100, ("Dry run complete" if dry else "Done")
         else:
-            JOB.stage = "失敗"
+            JOB.stage = "Failed"
     except Exception as e:                                   # never die silently
-        JOB.error = "內部錯誤：%s" % e
+        JOB.error = "Internal error: %s" % e
         JOB.add("ERROR: " + JOB.error + "\n")
         JOB.rc = 1
     finally:
@@ -136,11 +136,12 @@ def disk_json(d):
 
 def state(show_all, rescan):
     extra = core.mount_payload_partitions() if rescan else []
-    rootfs, kernels = core.scan_payload(extra)
+    rootfs, kernels, initrds = core.scan_payload(extra, initrds=True)
     disks = core.list_disks(show_all)
     return {
         "disks": [disk_json(d) for d in disks],
         "rootfs": [{"path": p, "label": l} for p, l in rootfs],
+        "initrds": [{"path": p, "label": l} for p, l in initrds],
         "kernels": [{"path": p, "label": l, "arch": core.detect_arch(BACKEND_MOD, p)} for p, l in kernels],
         "env": env_check(),
         "backend": bool(BACKEND),
@@ -157,24 +158,30 @@ def check_start(body):
         "boot_name": str(body.get("boot_name", "")).strip(),
         "rootfs": str(body.get("rootfs", "")),
         "kernel": str(body.get("kernel", "")),
+        "initrd": str(body.get("initrd", "")),
         "arch": body.get("arch", "auto"),
         "esp_size": str(body.get("esp_size", "")).strip(),
         "serial": str(body.get("serial", "")).strip(),
         "cmdline": str(body.get("cmdline", "")).strip(),
     }
-    if opts["mode"] not in ("ram", "disk"):
-        return opts, dry, False, "模式錯誤。"
+    if opts["mode"] not in ("ram", "disk", "live"):
+        return opts, dry, False, "Invalid mode."
+    if opts["rootfs"].endswith(core.SQUASH_SUFFIXES):
+        if not opts["initrd"]:
+            opts["initrd"] = core.find_initrd(opts["rootfs"], opts["kernel"])
+    else:
+        opts["initrd"] = ""
     err = core.validate(opts)
     if err:
         return opts, dry, False, err
     disks = {d.path: d for d in core.list_disks(True)}
     disk = disks.get(opts["device"])
     if not disk:
-        return opts, dry, False, "找不到磁碟 %s（請重新整理）。" % opts["device"]
+        return opts, dry, False, "Disk %s not found (please refresh)." % opts["device"]
     if disk.live_medium:
-        return opts, dry, False, "%s 是目前的開機媒體，不能作為燒錄目標。" % disk.path
+        return opts, dry, False, "%s is the current boot media and cannot be a flash target." % disk.path
     if not dry and str(body.get("confirm", "")).strip() != disk.name:
-        return opts, dry, False, "確認字串不符，請輸入磁碟名稱 %s。" % disk.name
+        return opts, dry, False, "Confirmation text does not match; type the disk name %s." % disk.name
     return opts, dry, bool(body.get("verify", True)), ""
 
 
@@ -249,19 +256,19 @@ class Handler(BaseHTTPRequestHandler):
         body = self.read_body()
         if path == "/api/start":
             if not BACKEND:
-                return self.send_json({"error": "找不到 nvme_rootfs.py"}, 500)
+                return self.send_json({"error": "nvme_rootfs.py not found"}, 500)
             with JOB.lock:
                 if JOB.running:
-                    return self.send_json({"error": "已有作業進行中。"}, 409)
+                    return self.send_json({"error": "A job is already running."}, 409)
             opts, dry, verify, err = check_start(body)
             if err:
                 return self.send_json({"error": err}, 400)
             with JOB.lock:
                 if JOB.running:
-                    return self.send_json({"error": "已有作業進行中。"}, 409)
+                    return self.send_json({"error": "A job is already running."}, 409)
                 JOB.reset()
                 JOB.running, JOB.dry, JOB.t0 = True, dry, time.time()
-                JOB.stages = core.STAGES_RAM if opts["mode"] == "ram" else core.STAGES_DISK
+                JOB.stages = core.stages_for(opts["mode"], opts["rootfs"])
             threading.Thread(target=run_job, args=(opts, dry, verify), daemon=True).start()
             return self.send_json({"ok": True})
         if path == "/api/cancel":
@@ -271,11 +278,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": bool(proc)})
         if path == "/api/power":
             if JOB.running:
-                return self.send_json({"error": "作業進行中。"}, 409)
+                return self.send_json({"error": "A job is running."}, 409)
             action = body.get("action")
             if action not in ("reboot", "poweroff"):
                 return self.send_json({"error": "bad action"}, 400)
-            subprocess.Popen(["systemctl", action])
+            threading.Thread(target=core.power_now, args=(action,), daemon=True).start()
             return self.send_json({"ok": True})
         self.deny(404, "not found")
 
@@ -307,7 +314,7 @@ def main():
 PAGE = r"""<!doctype html>
 <html lang="zh-Hant"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>NVMe Rootfs 燒錄工具</title>
+<title>NVMe Rootfs Flash Tool</title>
 <style>
 :root{--bg:#f3f4f6;--card:#fff;--fg:#1f2933;--mut:#616e7c;--line:#d5dae0;--acc:#0b6bcb;--bad:#c0392b;--ok:#1e8449;--warn:#a05000}
 @media(prefers-color-scheme:dark){:root{--bg:#161b22;--card:#1f262f;--fg:#e6edf3;--mut:#9aa7b4;--line:#33404d;--acc:#4da3ff;--bad:#ff7b6b;--ok:#5fd18a;--warn:#e0a458}}
@@ -330,92 +337,97 @@ dialog{border:1px solid var(--line);border-radius:12px;background:var(--card);co
 dialog::backdrop{background:rgba(0,0,0,.55)}.parts{white-space:pre;font:12.5px ui-monospace,monospace;background:rgba(127,127,127,.12);padding:8px;border-radius:6px;max-height:140px;overflow:auto}
 .bottom{display:flex;gap:10px;flex-wrap:wrap}.sp{margin-left:auto}
 </style></head><body><main>
-<h1>NVMe Rootfs 燒錄工具</h1>
+<h1>NVMe Rootfs Flash Tool</h1>
 <div id="envwarn" class="note" style="display:none"></div>
 
-<section><h2>1. 選擇目標 NVMe 硬碟（整顆會被清除）</h2>
- <table><thead><tr><th></th><th>裝置</th><th>容量</th><th>型號</th><th>序號</th><th>狀態</th></tr></thead><tbody id="disks"></tbody></table>
- <div class="row" style="margin-top:8px"><label style="flex:0"><input type="checkbox" id="all"> 顯示所有磁碟（含 SATA / USB）</label><span></span><button id="refresh" style="flex:0;white-space:nowrap">重新整理</button></div>
- <div class="parts" id="parts" style="margin-top:8px">（請選擇一顆磁碟）</div>
+<section><h2>1. Select the target NVMe disk (the whole disk will be ERASED)</h2>
+ <table><thead><tr><th></th><th>Device</th><th>Size</th><th>Model</th><th>Serial</th><th>Status</th></tr></thead><tbody id="disks"></tbody></table>
+ <div class="row" style="margin-top:8px"><label style="flex:0"><input type="checkbox" id="all"> Show all disks (incl. SATA / USB)</label><span></span><button id="refresh" style="flex:0;white-space:nowrap">Refresh</button></div>
+ <div class="parts" id="parts" style="margin-top:8px">(select a disk)</div>
 </section>
 
-<section><h2>2. 選擇要燒錄的 rootfs 與 vmlinuz</h2>
- <div class="grid"><span>rootfs</span><select id="rootfs"></select><span>vmlinuz</span><select id="kernel"></select></div>
+<section><h2>2. Choose the rootfs and vmlinuz to flash</h2>
+ <div class="grid"><span>rootfs</span><select id="rootfs"></select><span>vmlinuz</span><select id="kernel"></select>
+  <span>initrd</span><select id="initrd"></select></div>
  <div class="mut" id="payloadnote" style="margin-top:6px"></div>
 </section>
 
-<section><h2>3. 燒錄模式</h2>
- <label><input type="radio" name="mode" value="ram"> <b>RAM 開機</b>：vmlinuz + cpio.gz 放進 ESP，GRUB 當 initramfs 載入（重開機變更消失，剩餘空間為 data 分割區）</label>
- <label><input type="radio" name="mode" value="disk"> <b>磁碟安裝</b>：rootfs 解開到 ext4，一般 OS 方式開機（資料保留，建議用 .tar.gz）</label>
+<section><h2>3. Flash mode</h2>
+ <label><input type="radio" name="mode" value="ram"> <b>RAM boot</b>: cpio.gz (+ vmlinuz) is placed on the ESP and loaded by GRUB as initramfs; a .squashfs (+ vmlinuz + initrd) is copied into RAM at boot (toram). Changes vanish on reboot</label>
+ <label><input type="radio" name="mode" value="live"> <b>Live squashfs</b> (squashfs only): filesystem.squashfs is kept as-is on an ext4 LIVE partition and booted live through the initrd (initrd must sit next to the squashfs or kernel)</label>
+ <label><input type="radio" name="mode" value="disk"> <b>Disk install</b>: rootfs (.tar.gz / .cpio.gz / .squashfs) is extracted to ext4 and booted like a normal OS (data persists)</label>
  <div class="note" id="modenote"></div>
- <div class="row"><label style="flex:0;white-space:nowrap">開機名稱</label><input type="text" id="bootname" value="ubuntu" style="max-width:200px;flex:0">
-  <label style="flex:0;white-space:nowrap"><input type="checkbox" id="verify" checked> 燒錄前驗證 gzip 完整性</label></div>
- <details style="margin-top:8px"><summary>進階選項</summary>
-  <div class="grid" style="margin-top:8px"><span>目標架構</span><select id="arch"><option value="auto">自動（依 kernel）</option><option value="x86_64">x86_64</option><option value="arm64">arm64</option></select>
-  <span>ESP 大小</span><input type="text" id="esp" placeholder="留空 = 自動（磁碟 1GiB / RAM 8GiB）">
-  <span>序列埠</span><input type="text" id="serial" value="auto" placeholder="auto / none / ttyS0,115200">
-  <span>kernel 參數</span><input type="text" id="cmdline" placeholder="額外 kernel 參數"></div></details>
+ <div class="row"><label style="flex:0;white-space:nowrap">Boot entry name</label><input type="text" id="bootname" value="ubuntu" style="max-width:200px;flex:0">
+  <label style="flex:0;white-space:nowrap"><input type="checkbox" id="verify" checked> Verify gzip integrity before flashing</label></div>
+ <details style="margin-top:8px"><summary>Advanced options</summary>
+  <div class="grid" style="margin-top:8px"><span>Target arch</span><select id="arch"><option value="auto">Auto (from kernel)</option><option value="x86_64">x86_64</option><option value="arm64">arm64</option></select>
+  <span>ESP size</span><input type="text" id="esp" placeholder="empty = auto (disk 1GiB / RAM 8GiB)">
+  <span>Serial console</span><input type="text" id="serial" value="auto" placeholder="auto / none / ttyS0,115200">
+  <span>Kernel args</span><input type="text" id="cmdline" placeholder="Extra kernel args"></div></details>
 </section>
 
-<section><h2>4. 進度</h2>
- <div class="row"><span id="stage">待命</span><span id="elapsed" style="text-align:right"></span></div>
+<section><h2>4. Progress</h2>
+ <div class="row"><span id="stage">Idle</span><span id="elapsed" style="text-align:right"></span></div>
  <div class="bar"><div id="fill"></div></div><pre id="log"></pre>
 </section>
 
 <div class="bottom">
- <button id="dry">預演（不寫入）</button><button id="go" class="go">開始燒錄</button><button id="cancel" disabled>中止</button>
- <span class="sp"></span><button id="reboot">重新啟動</button><button id="poweroff">關機</button>
+ <button id="dry">Dry run (no writes)</button><button id="go" class="go">Start flashing</button><button id="cancel" disabled>Abort</button>
+ <span class="sp"></span><button id="reboot">Reboot</button><button id="poweroff">Power off</button>
 </div>
 
-<dialog id="dlg"><h2 style="margin-top:0">確認清除並燒錄</h2>
+<dialog id="dlg"><h2 style="margin-top:0">Confirm erase and flash</h2>
  <div id="dtext"></div><div class="parts" id="dparts" style="margin:8px 0"></div>
- <p>此動作無法復原。若確定，請輸入 <b id="dname"></b> 後按確認。</p>
+ <p>This cannot be undone. To proceed, type <b id="dname"></b> and press Confirm.</p>
  <input type="text" id="dconfirm" autocomplete="off">
- <div class="bottom" style="margin-top:12px"><button id="dok" class="go" disabled>確認燒錄</button><button id="dcancel">取消</button></div>
+ <div class="bottom" style="margin-top:12px"><button id="dok" class="go" disabled>Confirm flash</button><button id="dcancel">Cancel</button></div>
 </dialog>
 
 <script>
 const T="__TOKEN__";let S={disks:[],rootfs:[],kernels:[]},sel=null,logPos=0,timer=null;
 const $=id=>document.getElementById(id);
 async function api(path,body){const o=body===undefined?{headers:{"X-Token":T}}:{method:"POST",headers:{"X-Token":T,"Content-Type":"application/json"},body:JSON.stringify(body)};
- const r=await fetch(path,o);const j=await r.json().catch(()=>({error:"回應格式錯誤"}));if(!r.ok)throw new Error(j.error||r.statusText);return j}
+ const r=await fetch(path,o);const j=await r.json().catch(()=>({error:"Invalid response format"}));if(!r.ok)throw new Error(j.error||r.statusText);return j}
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const base=p=>p.split("/").pop();
 
 function drawDisks(){const tb=$("disks");tb.innerHTML="";
- if(!S.disks.length){tb.innerHTML='<tr><td colspan="6" class="mut">找不到可用的磁碟。</td></tr>';return}
+ if(!S.disks.length){tb.innerHTML='<tr><td colspan="6" class="mut">No usable disks found.</td></tr>';return}
  S.disks.forEach(d=>{const tr=document.createElement("tr");
-  const state=d.live?"目前開機媒體（禁止）":(d.mounts.length?"有掛載："+d.mounts.slice(0,2).join(","):"可用");
+  const state=d.live?"Current boot media (forbidden)":(d.mounts.length?"Mounted: "+d.mounts.slice(0,2).join(","):"Available");
   tr.className="disk"+(d.live?" off":"")+(sel&&sel.path===d.path?" sel":"");
   tr.innerHTML=`<td><input type="radio" ${sel&&sel.path===d.path?"checked":""} ${d.live?"disabled":""}></td><td>${esc(d.path)}</td><td>${esc(d.size_h)}</td><td>${esc(d.model)}</td><td>${esc(d.serial)}</td><td class="${d.live?"bad":""}">${esc(state)}</td>`;
-  if(!d.live)tr.onclick=()=>{sel=d;drawDisks();$("parts").textContent="現有內容（將被清除）：\n"+d.parts};tb.appendChild(tr)})}
+  if(!d.live)tr.onclick=()=>{sel=d;drawDisks();$("parts").textContent="Current contents (will be ERASED):\n"+d.parts};tb.appendChild(tr)})}
 
-function fill(sel_,items,withNone){sel_.innerHTML="";
- if(withNone){const o=document.createElement("option");o.value="";o.textContent="（不指定，使用 rootfs 內建 kernel）";sel_.appendChild(o)}
+function fill(sel_,items,withNone,noneText){sel_.innerHTML="";
+ if(withNone){const o=document.createElement("option");o.value="";o.textContent=noneText||"(none - use the kernel inside the rootfs)";sel_.appendChild(o)}
  items.forEach(i=>{const o=document.createElement("option");o.value=i.path;o.textContent=i.label+(i.arch?"  ["+i.arch+"]":"");sel_.appendChild(o)})}
 
 function guess(){const r=$("rootfs").value,k=$("kernel").value;
- const m=/\.(tar\.gz|tgz)$/.test(r)?"disk":(r&&k?"ram":"disk");document.querySelector(`input[name=mode][value=${m}]`).checked=true;modeNote()}
+ const m=/\.(squashfs|sqsh|sfs|tar\.gz|tgz)$/.test(r)?"disk":(r&&k?"ram":"disk");document.querySelector(`input[name=mode][value=${m}]`).checked=true;modeNote()}
 function modeNote(){const m=document.querySelector("input[name=mode]:checked").value;
- $("modenote").textContent=m==="ram"?"RAM 模式：ESP 預設 8 GiB，rootfs（cpio.gz）必須小於 4 GiB（FAT32 限制），且必須指定 vmlinuz。"
- :"磁碟安裝：若 rootfs 內已有 /boot/vmlinuz-*，會使用 rootfs 自帶 kernel，你選的 vmlinuz 只在 rootfs 沒有 kernel 時才會被複製進去。cpio 不含 xattr/ACL，建議改用 .tar.gz。"}
+ $("modenote").textContent=m==="ram"?"RAM mode: with a cpio.gz the ESP defaults to 8 GiB, the rootfs must be under 4 GiB (FAT32 limit) and a vmlinuz is required. With a squashfs the ESP holds only kernel + initrd (1 GiB), the squashfs sits on an ext4 LIVE partition and is loaded into RAM at boot, so the machine needs more RAM than the squashfs size."
+ :m==="live"?"Live squashfs: ESP (1 GiB) holds GRUB + vmlinuz + initrd; the rest is an ext4 LIVE partition holding filesystem.squashfs. The initrd flavour (casper / live-boot / dracut) is detected automatically."
+ :"Disk install: if the rootfs already has /boot/vmlinuz-*, its own kernel is used; your chosen vmlinuz (and the initrd next to a squashfs) is copied only when the rootfs has no kernel. cpio does not preserve xattr/ACL, so .tar.gz or .squashfs is recommended."}
 function pickKernel(){const r=$("rootfs").value;if(!r)return;const dir=r.substring(0,r.lastIndexOf("/"));
- const same=S.kernels.find(k=>k.path.substring(0,k.path.lastIndexOf("/"))===dir)||S.kernels[0];$("kernel").value=same?same.path:""}
+ const same=S.kernels.find(k=>k.path.substring(0,k.path.lastIndexOf("/"))===dir)||S.kernels[0];$("kernel").value=same?same.path:"";
+ const ini=S.initrds.find(k=>k.path.substring(0,k.path.lastIndexOf("/"))===dir)||S.initrds[0];$("initrd").value=ini?ini.path:""}
 
 async function load(rescan){const j=await api("/api/state?all="+($("all").checked?1:0)+"&rescan="+(rescan?1:0));S=j;
  const keep=sel&&j.disks.find(d=>d.path===sel.path&&!d.live);sel=keep||null;
- const usable=j.disks.filter(d=>!d.live);if(!sel&&usable.length===1){sel=usable[0];$("parts").textContent="現有內容（將被清除）：\n"+sel.parts}
- if(!sel)$("parts").textContent=usable.length?"（請選擇一顆磁碟）":"找不到可用的 NVMe 硬碟。";
+ const usable=j.disks.filter(d=>!d.live);if(!sel&&usable.length===1){sel=usable[0];$("parts").textContent="Current contents (will be ERASED):\n"+sel.parts}
+ if(!sel)$("parts").textContent=usable.length?"(select a disk)":"No usable NVMe disk found.";
  drawDisks();const pr=$("rootfs").value;fill($("rootfs"),j.rootfs,false);if(pr)$("rootfs").value=pr;
- const pk=$("kernel").value;fill($("kernel"),j.kernels,true);if(!pr||!j.rootfs.some(r=>r.path===pr))pickKernel();else if(pk)$("kernel").value=pk;
- $("payloadnote").textContent=`找到 ${j.rootfs.length} 個 rootfs、${j.kernels.length} 個 kernel（來源：ISO 內 /payload，或 label 為 PAYLOAD 的分割區）`;
- const w=[];if(j.env.missing.length)w.push("缺少工具："+j.env.missing.join(" ")+"（燒錄會失敗，請先安裝）");
- if(!j.backend)w.push("找不到 nvme_rootfs.py");
- $("envwarn").style.display=w.length?"block":"none";$("envwarn").textContent=w.join("；");
+ const pi=$("initrd").value;fill($("initrd"),j.initrds,true,"(none - kernel only, or the initrd inside the rootfs)");
+ const pk=$("kernel").value;fill($("kernel"),j.kernels,true);if(!pr||!j.rootfs.some(r=>r.path===pr))pickKernel();else if(pk){$("kernel").value=pk;if(pi)$("initrd").value=pi}
+ $("payloadnote").textContent=`Found ${j.rootfs.length} rootfs, ${j.kernels.length} kernel(s), ${j.initrds.length} initrd(s) (source: /payload in the ISO, or a partition labelled PAYLOAD)`;
+ const w=[];if(j.env.missing.length)w.push("Missing tools: "+j.env.missing.join(" ")+"(flashing will fail; install them first)");
+ if(!j.backend)w.push("nvme_rootfs.py not found");
+ $("envwarn").style.display=w.length?"block":"none";$("envwarn").textContent=w.join("; ");
  if(!document.querySelector("input[name=mode]:checked"))guess();modeNote()}
 
 function opts(extra){return Object.assign({device:sel?sel.path:"",mode:document.querySelector("input[name=mode]:checked").value,
- boot_name:$("bootname").value,rootfs:$("rootfs").value,kernel:$("kernel").value,arch:$("arch").value,esp_size:$("esp").value,
+ boot_name:$("bootname").value,rootfs:$("rootfs").value,kernel:$("kernel").value,initrd:$("initrd").value,arch:$("arch").value,esp_size:$("esp").value,
  serial:$("serial").value,cmdline:$("cmdline").value,verify:$("verify").checked},extra||{})}
 
 function busy(b){["dry","go","reboot","poweroff"].forEach(i=>$(i).disabled=b);$("cancel").disabled=!b}
@@ -424,25 +436,25 @@ async function start(body){try{await api("/api/start",body)}catch(e){alert(e.mes
 async function poll(){clearTimeout(timer);let j;try{j=await api("/api/log?from="+logPos)}catch(e){timer=setTimeout(poll,1500);return}
  if(j.lines.length){const l=$("log"),at=l.scrollTop+l.clientHeight>=l.scrollHeight-8;l.textContent+=j.lines.join("\n")+"\n";if(at)l.scrollTop=l.scrollHeight}
  logPos=j.next;$("fill").style.width=j.pct+"%";$("stage").textContent=j.stage;
- $("elapsed").textContent=j.elapsed?`已用時間 ${Math.floor(j.elapsed/60)}:${String(j.elapsed%60).padStart(2,"0")}`:"";
+ $("elapsed").textContent=j.elapsed?`Elapsed ${Math.floor(j.elapsed/60)}:${String(j.elapsed%60).padStart(2,"0")}`:"";
  if(j.running){timer=setTimeout(poll,600);return}
- busy(false);if(j.rc===0)alert(j.dry?"預演完成（沒有寫入任何資料）。":"燒錄完成。\n請移除 USB 開機媒體後，按「重新啟動」從 NVMe 開機（UEFI）。");
- else if(j.rc!==null)alert("燒錄未完成（exit "+j.rc+"）。\n"+(j.error||"請查看記錄最後的 ERROR 行。"))}
+ busy(false);if(j.rc===0)alert(j.dry?"Dry run complete (nothing was written).":"Flashing complete.\nRemove the USB boot media, then press Reboot to boot from the NVMe (UEFI).");
+ else if(j.rc!==null)alert("Flashing did not complete (exit "+j.rc+").\n"+(j.error||"See the last ERROR line in the log."))}
 
-$("go").onclick=()=>{const o=opts();if(!sel){alert("請先選擇目標磁碟。");return}
- $("dtext").innerHTML=`<p><b>${esc(sel.path)}</b>　${esc(sel.size_h)}　${esc(sel.model)}</p><p>rootfs：${esc(base(o.rootfs))}<br>kernel：${o.kernel?esc(base(o.kernel)):"（rootfs 內建）"}<br>模式：${o.mode==="ram"?"RAM 開機":"磁碟安裝"}</p>`;
+$("go").onclick=()=>{const o=opts();if(!sel){alert("Please select a target disk first.");return}
+ $("dtext").innerHTML=`<p><b>${esc(sel.path)}</b> &nbsp; ${esc(sel.size_h)} &nbsp; ${esc(sel.model)}</p><p>rootfs: ${esc(base(o.rootfs))}<br>kernel: ${o.kernel?esc(base(o.kernel)):"(built into rootfs)"}<br>Mode: ${o.mode==="ram"?"RAM boot":o.mode==="live"?"Live squashfs":"Disk install"}</p>`;
  $("dparts").textContent=sel.parts;$("dname").textContent=sel.name;$("dconfirm").value="";$("dok").disabled=true;$("dlg").showModal()};
 $("dconfirm").oninput=()=>{$("dok").disabled=$("dconfirm").value.trim()!==sel.name};
 $("dcancel").onclick=()=>$("dlg").close();
 $("dok").onclick=()=>{$("dlg").close();start(opts({dry_run:false,confirm:$("dconfirm").value.trim()}))};
-$("dry").onclick=()=>{if(!sel){alert("請先選擇目標磁碟。");return}start(opts({dry_run:true}))};
-$("cancel").onclick=async()=>{if(confirm("中止燒錄會讓 NVMe 處於不可用狀態，確定中止？"))await api("/api/cancel",{})};
-$("reboot").onclick=async()=>{if(confirm("確定要重新啟動？"))try{await api("/api/power",{action:"reboot"})}catch(e){alert(e.message)}};
-$("poweroff").onclick=async()=>{if(confirm("確定要關機？"))try{await api("/api/power",{action:"poweroff"})}catch(e){alert(e.message)}};
+$("dry").onclick=()=>{if(!sel){alert("Please select a target disk first.");return}start(opts({dry_run:true}))};
+$("cancel").onclick=async()=>{if(confirm("Aborting will leave the NVMe in an unusable state. Abort anyway?"))await api("/api/cancel",{})};
+$("reboot").onclick=async()=>{if(confirm("Reboot now?"))try{await api("/api/power",{action:"reboot"})}catch(e){alert(e.message)}};
+$("poweroff").onclick=async()=>{if(confirm("Power off now?"))try{await api("/api/power",{action:"poweroff"})}catch(e){alert(e.message)}};
 $("refresh").onclick=()=>load(true);$("all").onchange=()=>load(false);
 $("rootfs").onchange=()=>{pickKernel();guess()};$("kernel").onchange=guess;
 document.querySelectorAll("input[name=mode]").forEach(r=>r.onchange=modeNote);
-load(true).then(()=>api("/api/log?from=0")).then(j=>{if(j.running){busy(true);poll()}}).catch(e=>{$("envwarn").style.display="block";$("envwarn").textContent="無法連到後端："+e.message});
+load(true).then(()=>api("/api/log?from=0")).then(j=>{if(j.running){busy(true);poll()}}).catch(e=>{$("envwarn").style.display="block";$("envwarn").textContent="Cannot reach the backend: "+e.message});
 </script></main></body></html>
 """
 

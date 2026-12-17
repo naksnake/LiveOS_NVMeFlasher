@@ -4,6 +4,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -19,31 +20,59 @@ PAYLOAD_DIRS = [
     "/mnt/payload",
 ]
 PAYLOAD_LABELS = ("PAYLOAD", "NVMEPAYLOAD")           # extra USB partition holding the files
-ROOTFS_SUFFIXES = (".cpio.gz", ".gz.cpio", ".tar.gz", ".tgz")
+# Tools the flashing backend runs: (command, Debian/Ubuntu package).
+# REQUIRED ones block flashing; RECOMMENDED ones only improve robustness (release busy disks,
+# detect the initrd flavour of zstd initrds, boot-from-NVMe) but are bundled/installed with the rest.
+REQUIRED_TOOLS = [("parted", "parted"), ("mkfs.vfat", "dosfstools"), ("mkfs.ext4", "e2fsprogs"),
+                  ("grub-install", "grub2-common"), ("blkid", "util-linux"), ("wipefs", "util-linux"),
+                  ("lsblk", "util-linux"), ("mount", "mount"), ("findmnt", "util-linux"),
+                  ("cpio", "cpio"), ("tar", "tar"), ("gzip", "gzip")]
+RECOMMENDED_TOOLS = [("sgdisk", "gdisk"), ("pigz", "pigz"), ("fuser", "psmisc"), ("zstd", "zstd"),
+                     ("efibootmgr", "efibootmgr"), ("partprobe", "parted"),
+                     ("unsquashfs", "squashfs-tools")]
+
+
+def missing_tool_list(tools):
+    import shutil
+    return [(t, p) for t, p in tools if not shutil.which(t)]
+
+
+SQUASH_SUFFIXES = (".squashfs", ".sqsh", ".sfs")
+ROOTFS_SUFFIXES = (".cpio.gz", ".gz.cpio", ".tar.gz", ".tgz") + SQUASH_SUFFIXES
 
 # (substring of a backend "==> " line, progress %, label) in the order the backend prints them
 STAGES_DISK = [
-    ("Releasing anything", 4, "釋放磁碟占用"),
-    ("Wiping signatures", 8, "清除舊資料 / 建立 GPT"),
-    ("Formatting", 14, "格式化分割區"),
-    ("Mounting root", 18, "掛載 root"),
-    ("Extracting", 22, "解開 rootfs（最久，請耐心等待）"),
-    ("Mounting ESP", 72, "掛載 ESP"),
-    ("Locating kernel", 76, "尋找 kernel"),
-    ("Writing /etc/fstab", 80, "寫入 fstab"),
-    ("Installing GRUB", 84, "安裝 GRUB"),
-    ("Writing /boot/grub/grub.cfg", 88, "寫入 grub.cfg"),
-    ("Finalizing bootloader", 92, "chroot 內完成 bootloader"),
-    ("Result", 98, "收尾"),
+    ("Releasing anything", 4, "Releasing disk usage"),
+    ("Wiping signatures", 8, "Wiping old data / creating GPT"),
+    ("Formatting", 14, "Formatting partitions"),
+    ("Mounting root", 18, "Mounting root"),
+    ("Extracting", 22, "Extracting rootfs (slowest, please wait)"),
+    ("Mounting ESP", 72, "Mounting ESP"),
+    ("Locating kernel", 76, "Locating kernel"),
+    ("Writing /etc/fstab", 80, "Writing fstab"),
+    ("Installing GRUB", 84, "Installing GRUB"),
+    ("Writing /boot/grub/grub.cfg", 88, "Writing grub.cfg"),
+    ("Finalizing bootloader", 92, "Finalizing bootloader in chroot"),
+    ("Result", 98, "Wrapping up"),
+]
+STAGES_LIVE = [
+    ("Releasing anything", 5, "Releasing disk usage"),
+    ("Wiping signatures", 10, "Wiping old data / creating GPT"),
+    ("Formatting", 20, "Formatting partitions"),
+    ("Mounting ESP", 30, "Mounting ESP"),
+    ("Installing GRUB", 40, "Installing GRUB"),
+    ("Copying kernel and initrd", 50, "Copying vmlinuz + initrd to ESP"),
+    ("Copying filesystem.squashfs", 55, "Copying filesystem.squashfs (slowest)"),
+    ("Writing grub.cfg", 95, "Writing grub.cfg"),
 ]
 STAGES_RAM = [
-    ("Releasing anything", 5, "釋放磁碟占用"),
-    ("Wiping signatures", 10, "清除舊資料 / 建立 GPT"),
-    ("Formatting", 20, "格式化分割區"),
-    ("Mounting ESP", 30, "掛載 ESP"),
-    ("Installing GRUB", 40, "安裝 GRUB"),
-    ("Copying kernel and initramfs", 55, "複製 vmlinuz + rootfs 到 ESP（最久）"),
-    ("Writing grub.cfg", 95, "寫入 grub.cfg"),
+    ("Releasing anything", 5, "Releasing disk usage"),
+    ("Wiping signatures", 10, "Wiping old data / creating GPT"),
+    ("Formatting", 20, "Formatting partitions"),
+    ("Mounting ESP", 30, "Mounting ESP"),
+    ("Installing GRUB", 40, "Installing GRUB"),
+    ("Copying kernel and initramfs", 55, "Copying vmlinuz + rootfs to ESP (slowest)"),
+    ("Writing grub.cfg", 95, "Writing grub.cfg"),
 ]
 
 
@@ -90,7 +119,7 @@ class Disk:
             walk(c)
         return found
 
-    def partition_text(self, empty="(沒有分割區 / 空白磁碟)"):
+    def partition_text(self, empty="(no partitions / blank disk)"):
         lines = []
 
         def walk(n, depth):
@@ -171,6 +200,108 @@ def list_disks(show_all=False):
     return [d for d in disks if show_all or d.is_nvme()]
 
 
+DATA_FSTYPES = ("iso9660", "udf", "vfat", "exfat", "ext4", "ext3", "ext2", "ntfs", "ntfs3", "fuseblk", "btrfs", "xfs")
+SKIP_MOUNTS = ("/", "/boot", "/boot/efi", "/usr", "/var", "/home", "/run", "/dev", "/proc", "/sys", "/tmp")
+
+
+def mounted_payload_dirs():
+    """<mountpoint>/payload for every mounted data filesystem (boot ISO, USB sticks, data partitions)."""
+    dirs = []
+    try:
+        lines = open("/proc/mounts").read().splitlines()
+    except OSError:
+        return dirs
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3 or parts[2] not in DATA_FSTYPES:
+            continue
+        mp = parts[1].replace("\\040", " ")
+        if mp in SKIP_MOUNTS or mp.startswith(("/run/user", "/snap", "/sys", "/proc")):
+            continue
+        dirs.append(os.path.join(mp, "payload"))
+    return dirs
+
+
+def mount_boot_iso():
+    """The ISO may not be mounted (booted with toram / from RAM): mount iso9660/udf devices read-only."""
+    mounted = []
+    for dev in run_out(["blkid", "-t", "TYPE=iso9660", "-o", "device"]).split() + \
+               run_out(["blkid", "-t", "TYPE=udf", "-o", "device"]).split():
+        mp = "/mnt/payload-iso-" + os.path.basename(dev)
+        if subprocess.run(["mountpoint", "-q", mp]).returncode != 0:
+            os.makedirs(mp, exist_ok=True)
+            if subprocess.run(["mount", "-o", "ro", dev, mp], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode != 0:
+                continue
+        mounted.append(os.path.join(mp, "payload"))
+    return mounted
+
+
+def payload_diagnostics(extra_dirs=()):
+    """Human-readable lines: which places were searched and what is in them."""
+    lines = []
+    for d in list(PAYLOAD_DIRS) + list(extra_dirs) + mounted_payload_dirs():
+        if not d:
+            continue
+        if os.path.isdir(d):
+            try:
+                n = len(os.listdir(d))
+            except OSError:
+                n = -1
+            lines.append("%s : %s" % (d, "%d entries" % n if n >= 0 else "unreadable"))
+        else:
+            lines.append("%s : missing" % d)
+    return lines
+
+
+def power_now(action, graceful=True, log=print):
+    """reboot / poweroff that cannot get stuck. On a live system the normal shutdown path may wait forever
+    (Ubuntu's 'remove the installation medium, press ENTER', a USB/Ventoy device that will not detach, a
+    service that never stops). Everything is already synced and unmounted here, so escalate:
+    systemctl -> systemctl --force -> <action> -f -> (reboot only) every kernel reboot method -> SysRq.
+    Returns only when nothing worked or NVME_NO_POWER=1 (tests)."""
+    import time
+    if action not in ("reboot", "poweroff"):
+        raise ValueError(action)
+    try:
+        os.sync()
+    except OSError:
+        pass
+    if os.environ.get("NVME_NO_POWER") == "1":
+        return
+
+    def run(cmd, wait):
+        if not shutil.which(cmd[0]):
+            return
+        try:
+            subprocess.call(cmd, stdin=subprocess.DEVNULL, timeout=15)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        time.sleep(wait)                      # still alive after this = that method did not work
+
+    if graceful:
+        run(["systemctl", "--no-block", action], 12)
+    log("normal %s did not finish, forcing it" % action)
+    run(["systemctl", "--force", action], 5)
+    run([action, "-f"], 5)
+    if action == "reboot":
+        for how in ("efi", "acpi", "pci", "kbd", "triple"):          # firmware-specific reset paths
+            try:
+                with open("/sys/kernel/reboot/type", "w") as f:
+                    f.write(how)
+            except OSError:
+                break
+            run(["reboot", "-f"], 4)
+    try:
+        for key in ("s", "u", "b" if action == "reboot" else "o"):    # sync, remount ro, then reset / power off
+            with open("/proc/sysrq-trigger", "w") as f:
+                f.write(key)
+            time.sleep(1)
+    except OSError:
+        pass
+    time.sleep(30)
+
+
 def mount_payload_partitions():
     """Mount (read-only) partitions labelled PAYLOAD so their files can be offered."""
     mounted = []
@@ -185,17 +316,39 @@ def mount_payload_partitions():
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
                 continue
         mounted.append(mp)
+    mounted += mount_boot_iso()
     return mounted
 
 
-def scan_payload(extra_dirs=()):
-    """-> (rootfs_list, kernel_list); each item (path, label)."""
+def find_payload_debs():
+    """.deb files in the payload (any folder, e.g. payload/debs/) for offline installation of missing tools."""
+    debs, seen = [], set()
+    for base in list(PAYLOAD_DIRS) + mounted_payload_dirs():
+        if not base or not os.path.isdir(base) or os.path.realpath(base) in seen:
+            continue
+        seen.add(os.path.realpath(base))
+        for cur, dirs, files in os.walk(base):
+            if cur[len(base):].count(os.sep) >= 3:
+                dirs[:] = []
+            debs += [os.path.join(cur, f) for f in sorted(files) if f.endswith(".deb")]
+    return debs
+
+
+def is_initrd_name(name):
+    low = name.lower()
+    return (("initrd" in low or "initramfs" in low) and not low.endswith(ROOTFS_SUFFIXES)
+            and not low.endswith((".deb", ".txt", ".md5", ".sha256", ".sig")))
+
+
+def scan_payload(extra_dirs=(), initrds=False):
+    """-> (rootfs_list, kernel_list) or, with initrds=True, (rootfs, kernels, initrds); items are (path, label).
+    The same file reachable through several mounts (/cdrom, /run/live/medium, a second ISO mount) is listed once."""
     roots, seen = [], set()
-    for d in list(PAYLOAD_DIRS) + list(extra_dirs):
+    for d in list(PAYLOAD_DIRS) + list(extra_dirs) + mounted_payload_dirs():
         if d and os.path.isdir(d) and os.path.realpath(d) not in seen:
             seen.add(os.path.realpath(d))
             roots.append(d)
-    rootfs, kernels = [], []
+    rootfs, kernels, inits, ids = [], [], [], set()
     for base in roots:
         for cur, dirs, files in os.walk(base):
             depth = cur[len(base):].count(os.sep)
@@ -204,19 +357,38 @@ def scan_payload(extra_dirs=()):
             for f in sorted(files):
                 p = os.path.join(cur, f)
                 try:
-                    size = os.path.getsize(p)
+                    st = os.stat(p)
                 except OSError:
                     continue
-                label = "%s  (%s)" % (os.path.relpath(p, base), human(size))
-                if f.endswith(ROOTFS_SUFFIXES):
-                    rootfs.append((p, label))
-                elif f.startswith("vmlinuz") or f in ("Image", "Image.gz"):
-                    kernels.append((p, label))
-    return rootfs, kernels
+                kind = ("rootfs" if f.endswith(ROOTFS_SUFFIXES) else
+                        "kernel" if ("vmlinuz" in f or f in ("Image", "Image.gz")) else
+                        "initrd" if is_initrd_name(f) else "")
+                if not kind:
+                    continue
+                ident = (st.st_dev, st.st_ino) if st.st_ino else (f, st.st_size)
+                if ident in ids or (kind, f, st.st_size) in ids:
+                    continue
+                ids.add(ident)
+                ids.add((kind, f, st.st_size))                 # same name+size from another medium counts as the same file
+                item = (p, "%s  (%s)" % (os.path.relpath(p, base), human(st.st_size)))
+                {"rootfs": rootfs, "kernel": kernels, "initrd": inits}[kind].append(item)
+    return (rootfs, kernels, inits) if initrds else (rootfs, kernels)
+
+
+def nearest_initrd(rootfs_path, kernel_path, initrds):
+    """Prefer the initrd next to the kernel, then next to the rootfs, then the first one."""
+    for ref in (kernel_path, rootfs_path):
+        d = os.path.dirname(ref) if ref else ""
+        for p, _ in initrds:
+            if d and os.path.dirname(p) == d:
+                return p
+    return initrds[0][0] if initrds else ""
 
 
 def guess_mode(rootfs_path, kernel_path):
-    """cpio.gz + vmlinuz -> ram boot; tar.gz -> persistent disk install."""
+    """squashfs -> live boot; cpio.gz + vmlinuz -> ram boot; tar.gz -> persistent disk install."""
+    if rootfs_path and rootfs_path.endswith(SQUASH_SUFFIXES):
+        return "disk"                                  # unpacked onto the NVMe like a tar.gz (Live mode is opt-in)
     if rootfs_path and rootfs_path.endswith((".tar.gz", ".tgz")):
         return "disk"
     if rootfs_path and kernel_path:
@@ -233,6 +405,31 @@ def nearest_kernel(rootfs_path, kernels):
     return kernels[0][0] if kernels else ""
 
 
+def stages_for(mode, rootfs_path):
+    """Progress table for the backend's output of this mode (RAM + squashfs prints the live-boot steps)."""
+    if mode == "live" or (mode == "ram" and rootfs_path.endswith(SQUASH_SUFFIXES)):
+        return STAGES_LIVE
+    return STAGES_RAM if mode == "ram" else STAGES_DISK
+
+
+def find_initrd(rootfs_path, kernel_path=""):
+    """initrd / initramfs file next to the chosen rootfs or kernel ('' if none)."""
+    dirs = []
+    for p in (rootfs_path, kernel_path):
+        if p and os.path.dirname(p) not in dirs:
+            dirs.append(os.path.dirname(p))
+    for d in dirs:
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for n in names:
+            low = n.lower()
+            if ("initrd" in low or "initramfs" in low) and os.path.isfile(os.path.join(d, n)):
+                return os.path.join(d, n)
+    return ""
+
+
 def build_command(backend, opts, dry_run):
     cmd = [sys.executable, backend,
            "--device", opts["device"],
@@ -242,6 +439,8 @@ def build_command(backend, opts, dry_run):
            "--yes"]
     if opts.get("kernel"):
         cmd += ["--kernel", opts["kernel"]]
+    if opts.get("initrd"):
+        cmd += ["--initrd", opts["initrd"]]
     if opts.get("arch") in ("x86_64", "arm64"):
         cmd += ["--arch", opts["arch"]]
     if opts.get("esp_size"):
@@ -260,22 +459,30 @@ def build_command(backend, opts, dry_run):
 def validate(opts):
     """Return an error message or ''."""
     if not opts.get("device"):
-        return "請先選擇目標 NVMe 硬碟。"
+        return "Please select a target NVMe disk first."
     if not opts.get("rootfs") or not os.path.isfile(opts["rootfs"]):
-        return "找不到 rootfs 檔案，請選擇或瀏覽。"
+        return "rootfs file not found; please choose or browse."
     if not opts["rootfs"].endswith(ROOTFS_SUFFIXES):
-        return "rootfs 必須是 .cpio.gz 或 .tar.gz。"
-    if opts["mode"] == "ram":
-        if not opts["rootfs"].endswith((".cpio.gz", ".gz.cpio")):
-            return "RAM 模式需要 .cpio.gz 格式的 rootfs。"
+        return "rootfs must be .cpio.gz, .tar.gz or .squashfs."
+    is_sq = opts["rootfs"].endswith(SQUASH_SUFFIXES)
+    if opts["mode"] == "live" and not is_sq:
+        return "Live mode needs a .squashfs rootfs."
+    if opts["mode"] == "live" or (opts["mode"] == "ram" and is_sq):
         if not opts.get("kernel") or not os.path.isfile(opts["kernel"]):
-            return "RAM 模式必須指定 vmlinuz。"
+            return "Live mode requires a vmlinuz."
+        if not opts.get("initrd") or not os.path.isfile(opts["initrd"]):
+            return "Live mode requires an initrd (put it next to the squashfs)."
+    if opts["mode"] == "ram" and not is_sq:
+        if not opts["rootfs"].endswith((".cpio.gz", ".gz.cpio")):
+            return "RAM mode needs a .cpio.gz rootfs."
+        if not opts.get("kernel") or not os.path.isfile(opts["kernel"]):
+            return "RAM mode requires a vmlinuz."
     if opts.get("kernel") and not os.path.isfile(opts["kernel"]):
-        return "找不到 kernel 檔案：%s" % opts["kernel"]
+        return "Kernel file not found: %s" % opts["kernel"]
     if not re.fullmatch(r"[A-Za-z0-9_-]+", opts.get("boot_name") or ""):
-        return "開機名稱只能包含英數字、-、_。"
+        return "Boot entry name: letters, digits, - and _ only."
     if opts.get("esp_size") and not re.fullmatch(r"\d+\s*(M|MiB|MB|G|GiB|GB|T|TiB|TB)?", opts["esp_size"]):
-        return "ESP 大小格式錯誤，例如 1GiB、8GiB、512MiB。"
+        return "ESP size looks like 8GiB or 512MiB."
     return ""
 
 
