@@ -258,3 +258,14 @@ Ventoy copies the ISO as an ordinary file onto its exFAT/NTFS partition and boot
 
 - **Check the ISO file itself.** Compare its sha256 on another PC with the one of the build, or press `Ctrl+H` in the Ventoy boot menu to have Ventoy print the checksums. A 2.7 GB+ file copied to exFAT with a cheap stick, a fast-removal setting or an unsafe eject is the usual cause of a damaged tail (a squashfs keeps its xattr table in the last bytes).
 - **Preferred: keep the payload outside the ISO.** Create a folder `payload` on the big Ventoy partition and put `filesystem.squashfs`, the kernel, the initrd and `SHA256SUMS` there. The flasher mounts the partition labelled `Ventoy` read-only and lists `/payload` from it, so the ISO stays small and a payload change needs no ISO rebuild. The checksum file is verified before the disk is wiped.
+
+## "Works in QEMU, fails on the real machine"
+
+QEMU reads the ISO file directly; a real machine reads it through the USB stick (and, with Ventoy, through its device-mapper view of the ISO file). If the same ISO gives a damaged squashfs only on hardware, the data is being corrupted on the way. Before the disk is wiped the flasher now (1) reads the head/tail of every input twice with the page cache dropped and stops if the bytes differ, (2) prints kernel I/O / USB reset messages, (3) verifies `SHA256SUMS`, and (4) checks the squashfs superblock and xattr table.
+
+How to remove the cause for good:
+
+1. Keep the payload on its own partition, not inside the ISO: a folder `payload` on the Ventoy data partition, or a second stick labelled `PAYLOAD` (ext4/exFAT), plus `SHA256SUMS`.
+2. Use a USB 3 stick that is known good, plugged directly into a rear/motherboard port (no hub); check with `sha256sum` on another PC, and eject safely after copying.
+3. Rebuild the squashfs with `-no-xattrs` if you do not need file capabilities; this removes the damaged-table failure mode entirely.
+4. Test without touching the NVMe: `sudo ./nvme_rootfs.py --dry-run --device /dev/nvme0n1 --mode disk --rootfs /cdrom/payload/filesystem.squashfs --kernel ... --initrd ...`.

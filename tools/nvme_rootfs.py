@@ -552,6 +552,7 @@ class Flasher:
             else:
                 die("missing tool: cpio (apt install cpio)")
 
+        self.stable_read_check()
         self.verify_checksums()
 
         # inputs must not live on the disk that is about to be erased
@@ -577,6 +578,46 @@ class Flasher:
                 die("ESP %s too small for rootfs+kernel (~%d MiB); raise ESP_SIZE" % (self.esp_size, need_mib))
             if rootfs_bytes >= 4 * 1024 ** 3:
                 die("cpio.gz is >= 4 GiB, too big for FAT32. Rebuild smaller (FIRMWARE_MODE=gpunic, SLIM_TOOLS=1) or use MODE disk")
+
+    def stable_read_check(self):
+        """Read the head and tail of every input twice (page cache dropped in between). Different bytes for the
+        same offset mean the medium (USB stick, Ventoy mapping, cable, port) is unreliable: stop BEFORE the wipe."""
+        import hashlib
+
+        def sample(path, size):
+            h = hashlib.sha256()
+            with open(path, "rb") as f:
+                h.update(f.read(1 << 20))
+                f.seek(max(0, size - (4 << 20)))
+                h.update(f.read(4 << 20))
+            return h.hexdigest()
+
+        for path in [self.rootfs, self.kernel, self.initrd]:
+            if not path or not os.path.isfile(path):
+                continue
+            size = os.path.getsize(path)
+            first = sample(path, size)
+            try:
+                os.sync()
+                with open("/proc/sys/vm/drop_caches", "w") as f:
+                    f.write("3\n")
+            except OSError:
+                pass
+            if sample(path, size) != first:
+                self.show_io_errors()
+                die("%s reads back DIFFERENT bytes each time: the boot medium or its USB port/cable is unreliable. "
+                    "Use another USB stick/port, or put the payload on a separate reliable partition. Nothing was written."
+                    % os.path.basename(path))
+        info("read stability OK (head/tail of every input read twice, identical)")
+
+    def show_io_errors(self):
+        try:
+            lines = [l for l in out(["dmesg"]).splitlines()
+                     if any(k in l for k in ("I/O error", "blk_update_request", "Buffer I/O", "reset high-speed USB", "uas_"))]
+        except Exception:
+            lines = []
+        for l in lines[-8:]:
+            info("kernel: " + l.strip())
 
     def verify_checksums(self):
         """If SHA256SUMS / <file>.sha256 sits next to an input file, verify it BEFORE the disk is touched."""
@@ -701,12 +742,26 @@ class Flasher:
                     idx = struct.unpack("<%dQ" % n, f.read(8 * n))
                 ok = all(v < xtab for v in idx) and list(idx) == sorted(idx)
             if not ok:
+                self.show_io_errors()
                 try:
                     with open(self.rootfs, "rb") as f:
                         f.seek(xtab)
                         raw = f.read(24)
                         f.seek(max(0, size - 64))
                         tail = f.read(64)
+                    try:
+                        os.sync()
+                        open("/proc/sys/vm/drop_caches", "w").write("3\n")
+                    except OSError:
+                        pass
+                    with open(self.rootfs, "rb") as f:
+                        f.seek(xtab)
+                        raw2 = f.read(24)
+                    if raw2 != raw:
+                        info("the same bytes read twice DIFFER: %s vs %s" % (raw.hex(), raw2.hex()))
+                        die("%s: the boot medium returns unstable data (USB stick / port / cable). Try another stick "
+                            "or port, or keep the payload on a separate reliable partition. Nothing was written."
+                            % self.rootfs_name)
                     info("xattr table bytes read here  : %s" % raw.hex())
                     info("last 64 bytes of the file    : %s" % tail.hex())
                     info("(compare with: tail -c 64 FILE | xxd -p on the machine that built it)")
