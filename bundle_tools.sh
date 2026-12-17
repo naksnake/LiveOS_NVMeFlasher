@@ -13,7 +13,7 @@
 #   --arch A           x86_64 | arm64   (default: detected from the ISO)
 #   --suite NAME       Ubuntu codename, e.g. resolute   (default: read from the ISO's .disk/info)
 #   --packages "..."   packages to make sure are present
-#                      (default: grub2-common grub-common grub-efi-<arch>-bin efibootmgr parted dosfstools e2fsprogs gdisk cpio pigz)
+#                      (default: grub2-common grub-common grub-efi-<arch>-bin efibootmgr parted dosfstools e2fsprogs gdisk cpio pigz psmisc zstd)
 #   --archive URL      default http://archive.ubuntu.com/ubuntu        (x86_64)
 #   --ports URL        default http://ports.ubuntu.com/ubuntu-ports    (arm64)
 #   --keyring FILE     default /usr/share/keyrings/ubuntu-archive-keyring.gpg
@@ -71,7 +71,7 @@ case "$arch" in
     arm64|aarch64) arch=arm64; deb=arm64; mirror="$ports" ;;
     *) die "--arch must be x86_64 or arm64" ;;
 esac
-[ -n "$packages" ] || packages="grub2-common grub-common grub-efi-$deb-bin efibootmgr parted dosfstools e2fsprogs gdisk cpio pigz"
+[ -n "$packages" ] || packages="grub2-common grub-common grub-efi-$deb-bin efibootmgr parted dosfstools e2fsprogs gdisk cpio pigz psmisc zstd"
 
 # ---- suite (codename) from .disk/info:  Ubuntu-Server 26.04 LTS "Resolute Raccoon" - Release amd64 (...)
 if [ -z "$suite" ]; then
@@ -152,5 +152,13 @@ echo "==> downloading"
 "${APT[@]}" -q -y -d --no-install-recommends --no-upgrade install $packages >"$tmp/dl.log" 2>&1 || { tail -8 "$tmp/dl.log" >&2; die "download failed"; }
 mkdir -p "$out"
 cp "$apt_dir"/archives/*.deb "$out"/
+# verify: every requested package is either already in the live image or now in $out
+missing_pk=()
+for p in $packages; do
+    grep -q "^Package: $p\$" "$tmp/status" && continue
+    ls "$out"/"$p"_*.deb >/dev/null 2>&1 || missing_pk+=("$p")
+done
+[ "${#missing_pk[@]}" -eq 0 ] || die "not in the live image and not downloaded: ${missing_pk[*]}"
+echo "==> verified: all of [$packages] are in the live image or in $out"
 echo "==> $(find "$out" -name '*.deb' | wc -l) .deb files, $(du -sh "$out" | cut -f1), in $out"
 echo "    use them with:  ./remaster_iso.sh ... --extra-debs $out"

@@ -33,8 +33,7 @@ DEFAULT_SERIAL = {"x86_64": "ttyS0,115200", "arm64": "ttyAMA0,115200"}
 
 
 # what nvme_rootfs.py needs, and the Debian/Ubuntu package that provides it
-TOOL_PKGS = [("parted", "parted"), ("mkfs.vfat", "dosfstools"), ("mkfs.ext4", "e2fsprogs"),
-             ("grub-install", "grub2-common"), ("blkid", "util-linux"), ("wipefs", "util-linux"), ("lsblk", "util-linux")]
+TOOL_PKGS = core.REQUIRED_TOOLS
 
 
 def missing_tools(arch=None):
@@ -47,7 +46,7 @@ def missing_tools(arch=None):
 
 
 def apt_packages(missing):
-    pk = {p for _, p in missing}
+    pk = {p for _, p in missing} | {p for _, p in core.missing_tool_list(core.RECOMMENDED_TOOLS)}
     if any(p in ("grub2-common",) or p.startswith("grub-efi") for p in pk):
         pk |= {"grub2-common", "grub-common"}
     return sorted(pk)

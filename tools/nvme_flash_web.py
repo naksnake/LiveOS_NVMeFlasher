@@ -34,8 +34,8 @@ import nvme_flash_core as core  # noqa: E402
 
 TOKEN = secrets.token_urlsafe(24)
 PORT = 8765
-REQUIRED_TOOLS = ("parted", "mkfs.vfat", "mkfs.ext4", "grub-install", "blkid", "wipefs", "lsblk")
-OPTIONAL_TOOLS = ("cpio", "pigz", "sgdisk", "efibootmgr")
+REQUIRED_TOOLS = tuple(t for t, _ in core.REQUIRED_TOOLS)
+OPTIONAL_TOOLS = tuple(t for t, _ in core.RECOMMENDED_TOOLS)
 
 
 # =============================================================================

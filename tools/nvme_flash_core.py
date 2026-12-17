@@ -19,6 +19,22 @@ PAYLOAD_DIRS = [
     "/mnt/payload",
 ]
 PAYLOAD_LABELS = ("PAYLOAD", "NVMEPAYLOAD")           # extra USB partition holding the files
+# Tools the flashing backend runs: (command, Debian/Ubuntu package).
+# REQUIRED ones block flashing; RECOMMENDED ones only improve robustness (release busy disks,
+# detect the initrd flavour of zstd initrds, boot-from-NVMe) but are bundled/installed with the rest.
+REQUIRED_TOOLS = [("parted", "parted"), ("mkfs.vfat", "dosfstools"), ("mkfs.ext4", "e2fsprogs"),
+                  ("grub-install", "grub2-common"), ("blkid", "util-linux"), ("wipefs", "util-linux"),
+                  ("lsblk", "util-linux"), ("mount", "mount"), ("findmnt", "util-linux"),
+                  ("cpio", "cpio"), ("tar", "tar"), ("gzip", "gzip")]
+RECOMMENDED_TOOLS = [("sgdisk", "gdisk"), ("pigz", "pigz"), ("fuser", "psmisc"), ("zstd", "zstd"),
+                     ("efibootmgr", "efibootmgr"), ("partprobe", "parted")]
+
+
+def missing_tool_list(tools):
+    import shutil
+    return [(t, p) for t, p in tools if not shutil.which(t)]
+
+
 SQUASH_SUFFIXES = (".squashfs", ".sqsh", ".sfs")
 ROOTFS_SUFFIXES = (".cpio.gz", ".gz.cpio", ".tar.gz", ".tgz") + SQUASH_SUFFIXES
 

@@ -100,7 +100,7 @@ Pass your own ISO with `--iso` and the script uses it as is, with no network acc
 The official Server ISO ships without `grub-install` and the GRUB modules that the flashing backend needs. Without them the flasher stops with `missing tools: grub-install`. By default `make_iso.sh` fixes this:
 
 1. It reads the ISO's own package list (`/var/lib/dpkg/status` from its squashfs layers).
-2. It asks apt which packages are missing and downloads only those .deb files, for example `grub2-common`, `grub-efi-<arch>-bin`, `efibootmgr`, `parted`, `dosfstools`, `gdisk` and their dependencies. They are kept in `iso-cache/tools-<arch>-<iso name>/`.
+2. It asks apt which packages are missing and downloads only those .deb files, for example `grub2-common`, `grub-efi-<arch>-bin`, `efibootmgr`, `parted`, `dosfstools`, `gdisk`, `cpio`, `pigz`, `psmisc`, `zstd` and their dependencies. `bundle_tools.sh` verifies at the end that every package is either already in the image or downloaded, and `remaster_iso.sh` verifies that the key binaries (grub-install, parted, mkfs.fat, sgdisk, cpio, ...) really appear in the added layer; either check failing stops the build. They are kept in `iso-cache/tools-<arch>-<iso name>/`.
 3. It unpacks them into the added layer, so the flasher also works on machines without network.
 
 Details:
@@ -217,7 +217,7 @@ The tool refuses a vmlinuz whose architecture differs from the running live syst
 
 - **Server ISO layer chain:** the chain is read from `conf/conf.d/default-layer.conf` inside `casper/initrd`, and the new layer is selected with the `layerfs-path=` boot argument. Whether casper lets this argument override the initrd default must be confirmed on a real image.
 - **Text mode target:** `systemd.unit=nvme-flash.target` must replace the default target in the casper live environment and keep the installer from starting.
-- **Tools inside the live image:** `parted`, `mkfs.vfat`, `mkfs.ext4`, `grub-install`, `blkid`, `wipefs`, `lsblk`, python3, the GRUB modules in `/usr/lib/grub/<arch>-efi` and, for the boot-from-NVMe feature, `efibootmgr` are required. `make_iso.sh` bundles the missing ones by default. This was checked against the real Ubuntu 24.04 archive for x86_64; the arm64 path through `ports.ubuntu.com` has not been run.
+- **Tools inside the live image:** `parted`, `mkfs.vfat`, `mkfs.ext4`, `grub-install`, `blkid`, `wipefs`, `lsblk`, `mount`, `findmnt`, `cpio`, `tar`, `gzip`, python3 (the list lives in `REQUIRED_TOOLS` in `tools/nvme_flash_core.py`); recommended: `sgdisk`, `pigz`, `fuser` (psmisc), `zstd` (reads zstd initrds for Live squashfs mode), `efibootmgr`; the GRUB modules in `/usr/lib/grub/<arch>-efi` and, for the boot-from-NVMe feature, `efibootmgr` are required. `make_iso.sh` bundles the missing ones by default. This was checked against the real Ubuntu 24.04 archive for x86_64; the arm64 path through `ports.ubuntu.com` has not been run.
 - **Boot from NVMe:** tested with simulated firmware only. Some server firmware (especially on BMC platforms) may ignore `BootNext`.
 - **Signature key:** if the 26.04 signing key is newer than your `ubuntu-keyring`, the signature check fails. Update the package, or use `--skip-gpg` only if you accept the SHA256 check alone.
 - **Platforms:** nothing has been run on GB300, VR200 or B300 hardware, including serial port names and BMC virtual media. If your serial port differs from the defaults, pass `--console "..."`.
@@ -227,4 +227,3 @@ The tool refuses a vmlinuz whose architecture differs from the running live syst
 - **Secure Boot:** the official ISO can boot with Secure Boot on, because the kernel, initrd and shim are untouched. The GRUB that the backend installs on the NVMe is unsigned, so Secure Boot must be off on the target machine.
 - **Large files:** a single file of 4 GiB or more is stored with ISO-9660 level 3. If some firmware cannot read it, put the payload on a second USB partition labelled `PAYLOAD`; the flasher mounts and scans it.
 - **Console language:** the text UI is English and ASCII only.
-- **Browser UI language:** the Desktop browser UI and some messages in `tools/nvme_flash_core.py` are still written in Chinese. The Server text UI is not affected.

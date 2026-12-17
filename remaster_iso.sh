@@ -178,6 +178,16 @@ if [ -n "$extra_debs" ]; then
         echo "==> unpacking $(basename "$d")"
         dpkg-deb -x "$d" "$tree"
     done
+    # make sure what was unpacked really provides the tools the flasher needs
+    for chk in "grub2-common:usr/sbin/grub-install" "parted:usr/sbin/parted" "dosfstools:usr/sbin/mkfs.fat" \
+               "gdisk:usr/sbin/sgdisk" "cpio:usr/bin/cpio" "pigz:usr/bin/pigz" "psmisc:usr/bin/fuser" "zstd:usr/bin/zstd" \
+               "efibootmgr:usr/sbin/efibootmgr"; do
+        pk="${chk%%:*}"; f="${chk#*:}"
+        if ls "$extra_debs"/"$pk"_*.deb >/dev/null 2>&1; then
+            [ -e "$tree/$f" ] || [ -e "$tree/${f#usr/}" ] || die "$pk .deb was given but $f did not appear in the layer"
+        fi
+    done
+    ls "$extra_debs"/grub-efi-*-bin_*.deb >/dev/null 2>&1 && { ls -d "$tree"/usr/lib/grub/*-efi >/dev/null 2>&1 || die "grub-efi-*-bin .deb given but no /usr/lib/grub/<arch>-efi in the layer"; }
     # Ubuntu is merged-/usr: /bin /sbin /lib* are symlinks. A real directory of that name in our layer would
     # REPLACE the symlink in the overlay and hide the whole system, so move everything under /usr.
     for d in bin sbin lib lib32 lib64 libx32; do
