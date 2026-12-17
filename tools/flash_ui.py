@@ -184,12 +184,21 @@ class UI:
         if text and time.time() - ts < 6:
             self.put(h - 2, 1, text, self.A_WARN)
         elif self.missing and step in (1, 5):
-            self.put(h - 2, 1, ("Missing: %s. Press i to install (apt, needs network)" % ", ".join(t for t, _ in self.missing))[: w - 3], self.A_ERR)
+            self.put(h - 2, 1, ("Missing: %s. Press i to install (.deb files in payload/debs, else apt with network)" % ", ".join(t for t, _ in self.missing))[: w - 3], self.A_ERR)
         self.fill(h - 1, self.A_KEY)
         self.put(h - 1, 1, keys, self.A_KEY)
 
     def run_apt(self, pkgs):
         """Install packages with apt on the plain terminal; returns the exit code."""
+        debs = core.find_payload_debs()
+        if debs:
+            print("Installing %d .deb file(s) found in the payload (offline):" % len(debs))
+            for d in debs:
+                print("  " + d)
+            rc = subprocess.call(["dpkg", "-i"] + debs)
+            if not missing_tools():
+                return 0
+            print("dpkg finished (exit %d) but tools are still missing - trying apt..." % rc)
         return subprocess.call("apt-get update && apt-get install -y --no-install-recommends " + " ".join(pkgs), shell=True)
 
     def install_missing(self):

@@ -273,8 +273,7 @@ for a in "${archs[@]}"; do
     if [ "$no_bundle" -eq 1 ]; then
         :
     elif [ "$no_download" -eq 1 ]; then
-        echo "    NOTE: --no-download: not fetching missing tools. If the live ISO lacks grub-install the flasher will say so;"
-        echo "          pre-download them with bundle_tools.sh and pass --extra-debs DIR."
+        [ -n "$extra_debs" ] || die "--no-download without --extra-debs: the ISO would lack grub-install and the GRUB modules. Run ./bundle_tools.sh --iso FILE --out DIR first and pass --extra-debs DIR (or use --no-bundle and put the .deb files in payload/debs/)."
     else
         bundle_dir="$cache/tools-$a-${ISO_FILE%.iso}"
         if [ -f "$bundle_dir/.done" ]; then
@@ -282,9 +281,7 @@ for a in "${archs[@]}"; do
         elif "$here/bundle_tools.sh" --iso "$ISO_PATH" --out "$bundle_dir"; then
             touch "$bundle_dir/.done"
         else
-            echo "    WARNING: could not prepare the missing tools (see above). The ISO is still built; the flasher can install them"
-            echo "             with apt (key 'i') when the machine has network. Re-run later or use --no-bundle to silence this."
-            bundle_dir=""
+            die "could not download the tools the ISO lacks (grub-install, GRUB modules, ...; see above). An ISO without them cannot flash. Fix the network and re-run, pass --extra-debs DIR with the .deb files, or use --no-bundle to build anyway (then put the .deb files in payload/debs/)."
         fi
     fi
     extra_for_arch="$extra_debs"

@@ -109,6 +109,8 @@ Details:
 - Files that the .deb packages place in `/bin`, `/sbin` or `/lib` are moved under `/usr`. Ubuntu is merged-usr, and a real directory with those names in the layer would replace the symlink and hide the system.
 - `--no-bundle` skips the step. With `--no-download` nothing is fetched, so run `./bundle_tools.sh --iso FILE --out DIR` beforehand and pass `--extra-debs DIR`.
 - `./bundle_tools.sh --iso FILE --out DIR --dry-run` only lists what it would download.
+- **The build now stops** if the tools cannot be downloaded (no network, mirror problem), instead of producing an ISO that shows `GRUB modules (x86_64-efi) missing`. Use `--no-bundle` to build anyway.
+- **Offline fallback:** put the `.deb` files in `payload/debs/` (download them with `bundle_tools.sh --out payload/debs`). Pressing `i` on the first screen installs them with `dpkg -i` before trying apt.
 - Fallback: if a tool is still missing at run time, the flasher shows a red warning on the first screen. Press `i` to install the missing packages with apt (network needed). A real flash is refused while a tool is missing.
 
 `bundle_tools.sh` options: `--iso`, `--out`, `--arch`, `--suite` (Ubuntu codename, read from the ISO by default), `--packages`, `--archive`, `--ports`, `--keyring`, `--dry-run`, `--force`. arm64 packages come from `ports.ubuntu.com`.

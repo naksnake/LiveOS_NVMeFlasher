@@ -271,6 +271,20 @@ def mount_payload_partitions():
     return mounted
 
 
+def find_payload_debs():
+    """.deb files in the payload (any folder, e.g. payload/debs/) for offline installation of missing tools."""
+    debs, seen = [], set()
+    for base in list(PAYLOAD_DIRS) + mounted_payload_dirs():
+        if not base or not os.path.isdir(base) or os.path.realpath(base) in seen:
+            continue
+        seen.add(os.path.realpath(base))
+        for cur, dirs, files in os.walk(base):
+            if cur[len(base):].count(os.sep) >= 3:
+                dirs[:] = []
+            debs += [os.path.join(cur, f) for f in sorted(files) if f.endswith(".deb")]
+    return debs
+
+
 def scan_payload(extra_dirs=()):
     """-> (rootfs_list, kernel_list); each item (path, label)."""
     roots, seen = [], set()
