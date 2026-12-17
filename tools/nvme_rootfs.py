@@ -580,6 +580,7 @@ class Flasher:
         """Validate the image BEFORE the disk is touched: superblock vs file size, then unsquashfs -s."""
         import struct
         self.squash_args = []
+        self.squash_patch = None
         try:
             size = os.path.getsize(self.rootfs)
             with open(self.rootfs, "rb") as f:
@@ -610,21 +611,31 @@ class Flasher:
                 bad_xattr = "xattr table at %d is damaged (xattr ids=%s, inodes=%d)" % (xtab, xids, inodes)
         if bad_xattr:
             info("WARNING: " + bad_xattr)
-            if not which("unsquashfs"):
-                die("%s has a damaged xattr table and unsquashfs is not installed to try -no-xattrs" % self.rootfs_name)
-            try:
-                p = subprocess.run("timeout 180 unsquashfs -no-xattrs -l %s | head -n 3" % shlex.quote(self.rootfs),
-                                   shell=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT, text=True)
-                listing = p.stdout
-            except OSError:
-                listing = ""
-            if "squashfs-root" not in listing:
-                die("%s: damaged xattr table and the image is unreadable even with -no-xattrs (%s). "
-                    "Re-create or re-copy the squashfs; nothing was written." % (self.rootfs_name, listing.strip()[:200]))
-            info("WARNING: extracting WITHOUT xattrs (file capabilities / SELinux labels are lost). "
-                 "Rebuild the squashfs to keep them.")
+            # The id COUNT in the xattr table header is garbage but the table itself can still be located:
+            # it is the last thing in the image, so its index length bounds the real count. Extract a copy
+            # with the count repaired and xattrs skipped (they are unreadable anyway).
+            n = (used - (xtab + 16)) // 8
+            ok = 0 < n <= (1 << 20) and xtab + 16 + n * 8 <= size
+            if ok:
+                with open(self.rootfs, "rb") as f:
+                    f.seek(xtab + 16)
+                    idx = struct.unpack("<%dQ" % n, f.read(8 * n))
+                ok = all(v < xtab for v in idx) and list(idx) == sorted(idx)
+            if not ok:
+                die("%s: the xattr table is damaged beyond repair (%s). Re-create or re-copy the squashfs "
+                    "(e.g. mksquashfs ... -no-xattrs); nothing was written." % (self.rootfs_name, bad_xattr))
+            self.squash_patch = (xtab + 8, struct.pack("<I", (n - 1) * 512 + 1))
             self.squash_args = ["-no-xattrs"]
+            try:
+                dev_bytes = int(out(["lsblk", "-bdno", "SIZE", self.dev]).strip() or 0)
+            except ValueError:
+                dev_bytes = 0
+            need = size * 4 + self.esp_mib * 1024 * 1024
+            if dev_bytes and dev_bytes < need:
+                die("a repaired temporary copy of the squashfs is needed on the target disk: %s is too small "
+                    "(%d MiB, need about %d MiB)" % (self.dev, dev_bytes >> 20, need >> 20))
+            info("WARNING: the repaired copy is unpacked WITHOUT xattrs (file capabilities / SELinux labels are lost). "
+                 "Rebuild the squashfs to keep them.")
             return
         if which("unsquashfs"):
             cp = subprocess.run(["unsquashfs", "-s", self.rootfs], stdin=subprocess.DEVNULL,
@@ -808,7 +819,24 @@ class Flasher:
     def extract(self):
         if self.rootfs_type == "squash":
             # -f: write into the existing (empty) mount point, -n: no progress bar noise, xattrs are kept by default
-            rc = subprocess.call(["unsquashfs", "-f", "-n"] + getattr(self, "squash_args", []) + ["-d", ROOT_MNT, self.rootfs], stdin=subprocess.DEVNULL)
+            src, tmp = self.rootfs, None
+            if getattr(self, "squash_patch", None):
+                off, blob = self.squash_patch
+                tmp = os.path.join(ROOT_MNT, ".nvmeflash-image.squashfs")
+                log("Copying the squashfs with a repaired xattr table to %s" % tmp)
+                shutil.copyfile(self.rootfs, tmp)
+                with open(tmp, "r+b") as fo:                        # repair the 4-byte id count in place
+                    fo.seek(off)
+                    fo.write(blob)
+                    fo.flush()
+                    os.fsync(fo.fileno())
+                src = tmp
+            rc = subprocess.call(["unsquashfs", "-f", "-n"] + getattr(self, "squash_args", []) + ["-d", ROOT_MNT, src], stdin=subprocess.DEVNULL)
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
             if rc != 0:
                 die("unsquashfs failed (exit %d) for %s" % (rc, self.rootfs_name))
             os.sync()
