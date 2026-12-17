@@ -701,8 +701,20 @@ class Flasher:
                     idx = struct.unpack("<%dQ" % n, f.read(8 * n))
                 ok = all(v < xtab for v in idx) and list(idx) == sorted(idx)
             if not ok:
-                die("%s: the xattr table is damaged beyond repair (%s). Re-create or re-copy the squashfs "
-                    "(e.g. mksquashfs ... -no-xattrs); nothing was written." % (self.rootfs_name, bad_xattr))
+                try:
+                    with open(self.rootfs, "rb") as f:
+                        f.seek(xtab)
+                        raw = f.read(24)
+                        f.seek(max(0, size - 64))
+                        tail = f.read(64)
+                    info("xattr table bytes read here  : %s" % raw.hex())
+                    info("last 64 bytes of the file    : %s" % tail.hex())
+                    info("(compare with: tail -c 64 FILE | xxd -p on the machine that built it)")
+                except OSError:
+                    pass
+                die("%s: the xattr table is damaged beyond repair (%s). The copy on THIS medium is probably damaged "
+                    "(bad USB write or ISO read error): compare sha256sum with the original, re-write the USB stick, "
+                    "or rebuild the squashfs with -no-xattrs. Nothing was written." % (self.rootfs_name, bad_xattr))
             self.squash_patch = (xtab + 8, struct.pack("<I", (n - 1) * 512 + 1))
             self.squash_args = ["-no-xattrs"]
             try:
