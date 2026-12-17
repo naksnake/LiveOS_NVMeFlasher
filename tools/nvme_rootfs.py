@@ -594,6 +594,38 @@ class Flasher:
         if used > size:
             die("%s is truncated: the file is %d bytes but the image needs %d. Re-copy it (and re-build the ISO / "
                 "check the USB stick); nothing was written." % (self.rootfs_name, size, used))
+        # xattr table sanity: an id count larger than the inode count is impossible (garbage table)
+        inodes, = struct.unpack_from("<I", sb, 4)
+        xtab, = struct.unpack_from("<Q", sb, 56)
+        bad_xattr = ""
+        if xtab != 0xFFFFFFFFFFFFFFFF:
+            try:
+                with open(self.rootfs, "rb") as f:
+                    f.seek(xtab)
+                    hdr = f.read(16)
+                xids, = struct.unpack_from("<I", hdr, 8) if len(hdr) == 16 else (None,)
+            except (OSError, struct.error):
+                xids = None
+            if xtab >= used or xids is None or xids > max(inodes, 1) * 4:
+                bad_xattr = "xattr table at %d is damaged (xattr ids=%s, inodes=%d)" % (xtab, xids, inodes)
+        if bad_xattr:
+            info("WARNING: " + bad_xattr)
+            if not which("unsquashfs"):
+                die("%s has a damaged xattr table and unsquashfs is not installed to try -no-xattrs" % self.rootfs_name)
+            try:
+                p = subprocess.run("timeout 180 unsquashfs -no-xattrs -l %s | head -n 3" % shlex.quote(self.rootfs),
+                                   shell=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, text=True)
+                listing = p.stdout
+            except OSError:
+                listing = ""
+            if "squashfs-root" not in listing:
+                die("%s: damaged xattr table and the image is unreadable even with -no-xattrs (%s). "
+                    "Re-create or re-copy the squashfs; nothing was written." % (self.rootfs_name, listing.strip()[:200]))
+            info("WARNING: extracting WITHOUT xattrs (file capabilities / SELinux labels are lost). "
+                 "Rebuild the squashfs to keep them.")
+            self.squash_args = ["-no-xattrs"]
+            return
         if which("unsquashfs"):
             cp = subprocess.run(["unsquashfs", "-s", self.rootfs], stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
