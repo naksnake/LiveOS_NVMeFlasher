@@ -314,6 +314,76 @@ def elf_arch(path):
     return {0x3E: "x86_64", 0xB7: "arm64"}.get(int.from_bytes(head[18:20], "little"))
 
 
+def _unpack_any(blob):
+    """Decompress a kernel payload (gzip / xz / bzip2 / lzma / zstd); None when unknown or broken."""
+    import zlib, lzma, bz2
+    try:
+        if blob[:2] == b"\x1f\x8b":
+            return zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(blob)
+        if blob[:6] == b"\xfd7zXZ\x00":
+            return lzma.LZMADecompressor(format=lzma.FORMAT_XZ).decompress(blob)
+        if blob[:1] == b"\x5d":
+            return lzma.LZMADecompressor(format=lzma.FORMAT_ALONE).decompress(blob)
+        if blob[:3] == b"BZh":
+            return bz2.BZ2Decompressor().decompress(blob)
+        if blob[:4] == b"\x28\xb5\x2f\xfd" and which("zstd"):
+            return subprocess.run(["zstd", "-dc"], input=blob, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL).stdout or None
+    except Exception:
+        return None
+    return None
+
+
+def kernel_config(path):
+    """The kernel's own build config ({'CONFIG_X': 'y'|'m'|...}) read from the image (CONFIG_IKCONFIG), or None."""
+    import struct
+    import zlib
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return None
+    vmlinux = None
+    if raw[0x202:0x206] == b"HdrS" and len(raw) > 0x250:               # x86 bzImage
+        sects = raw[0x1f1] or 4
+        off, ln = struct.unpack_from("<II", raw, 0x248)
+        start = (sects + 1) * 512 + off
+        vmlinux = _unpack_any(raw[start:start + ln])
+    elif raw[4:8] == b"zimg" and len(raw) > 32:                         # EFI zboot (arm64/x86 distro kernels)
+        off, ln = struct.unpack_from("<II", raw, 8)
+        vmlinux = _unpack_any(raw[off:off + ln])
+    elif raw[:2] == b"\x1f\x8b":                                       # Image.gz
+        vmlinux = _unpack_any(raw)
+    if vmlinux is None:
+        vmlinux = raw                                                    # arm64 Image / uncompressed vmlinux
+    i = vmlinux.find(b"IKCFG_ST")
+    if i < 0:
+        return None
+    try:
+        text = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(vmlinux[i + 8:i + 8 + (4 << 20)]).decode("ascii", "replace")
+    except Exception:
+        return None
+    cfg = {}
+    for line in text.splitlines():
+        if line.startswith("CONFIG_") and "=" in line:
+            k, v = line.split("=", 1)
+            cfg[k] = v.strip()
+    return cfg or None
+
+
+def kernel_release(path):
+    """Version string of an x86 bzImage ('6.8.0-45-generic'), or ''."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(1 << 16)
+        if raw[0x202:0x206] != b"HdrS":
+            return ""
+        off = int.from_bytes(raw[0x20e:0x210], "little")
+        return raw[0x200 + off:0x200 + off + 64].split(b"\0")[0].decode("ascii", "replace").split()[0]
+    except (OSError, IndexError):
+        return ""
+
+
 def is_mounted(path):
     return subprocess.run(["mountpoint", "-q", path], stdin=subprocess.DEVNULL,
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
@@ -552,6 +622,7 @@ class Flasher:
             else:
                 die("missing tool: cpio (apt install cpio)")
 
+        self.check_kernel_boot()
         self.stable_read_check()
         self.verify_checksums()
 
@@ -578,6 +649,27 @@ class Flasher:
                 die("ESP %s too small for rootfs+kernel (~%d MiB); raise ESP_SIZE" % (self.esp_size, need_mib))
             if rootfs_bytes >= 4 * 1024 ** 3:
                 die("cpio.gz is >= 4 GiB, too big for FAT32. Rebuild smaller (FIRMWARE_MODE=gpunic, SLIM_TOOLS=1) or use MODE disk")
+
+    def check_kernel_boot(self):
+        """Disk install with a payload kernel: can it boot WITHOUT an initrd? (squashfs + vmlinuz only)"""
+        if self.mode != "disk" or not self.kernel:
+            return
+        need = {"BLK_DEV_NVME": "NVMe driver", "EXT4_FS": "ext4", "EFI_PARTITION": "GPT partitions"}
+        cfg = kernel_config(self.kernel)
+        if cfg is None:
+            if not self.initrd:
+                info("WARNING: no initrd and the kernel carries no readable build config: it boots only if NVMe, ext4 "
+                     "and GPT support are built in. If the first boot stops at 'unable to mount root', add an initrd.")
+            return
+        missing = [n for k, n in need.items() if cfg.get("CONFIG_" + k) != "y"]
+        if not missing:
+            info("kernel check: NVMe, ext4 and GPT are built in - this kernel boots without an initrd")
+        elif not self.initrd:
+            die("%s has %s as modules or disabled, so it cannot mount the NVMe root without an initrd. "
+                "Add an initrd to the payload (or use a kernel with these built in). Nothing was written."
+                % (os.path.basename(self.kernel), ", ".join(missing)))
+        else:
+            info("kernel check: %s are modules - the initrd is required" % ", ".join(missing))
 
     def stable_read_check(self):
         """Read the head and tail of every input twice (page cache dropped in between). Different bytes for the
@@ -1063,6 +1155,9 @@ class Flasher:
                                 "rootfs " + in_kernel)
                 in_initrd = ("/boot/initrd.img-" + kver
                              if os.path.isfile(os.path.join(ROOT_MNT, "boot/initrd.img-" + kver)) else "")
+                if self.kernel:
+                    info("WARNING: the rootfs has its own kernel (%s); the payload kernel %s is NOT used"
+                         % (in_kernel, os.path.basename(self.kernel)))
             else:
                 if not self.kernel:
                     die("the rootfs has no /boot/vmlinuz-* and no KERNEL was given")
@@ -1074,6 +1169,11 @@ class Flasher:
                 if self.initrd:
                     shutil.copy2(self.initrd, os.path.join(ROOT_MNT, "boot/initrd.img"))
                     in_initrd = "/boot/initrd.img"
+                rel = kernel_release(self.kernel)
+                if rel and not (os.path.isdir(os.path.join(ROOT_MNT, "lib/modules", rel))
+                                or os.path.isdir(os.path.join(ROOT_MNT, "usr/lib/modules", rel))):
+                    info("WARNING: kernel %s but the rootfs has no /lib/modules/%s - drivers that are modules "
+                         "in this kernel will be missing" % (rel, rel))
             info("kernel : " + in_kernel)
             info("initrd : " + (in_initrd or "(none - kernel must have ext4+nvme built in)"))
             if kver and not (os.path.isdir(os.path.join(ROOT_MNT, "lib/modules", kver))
@@ -1135,10 +1235,12 @@ class Flasher:
             os.makedirs(os.path.join(ROOT_MNT, "etc/default/grub.d"), exist_ok=True)
             with open(os.path.join(ROOT_MNT, "etc/default/grub.d/98-nvme-rootfs.cfg"), "w") as f:
                 f.write('GRUB_CMDLINE_LINUX_DEFAULT="%s"\nGRUB_TIMEOUT=3\nGRUB_DISABLE_OS_PROBER=true\n' % cmdline.strip())
+                if not (in_initrd or kver):          # kernel-only boot: without an initrd the kernel cannot resolve root=UUID=
+                    f.write("GRUB_DISABLE_LINUX_UUID=true\n")
         else:
             info("[dry-run] menuentry: linux %s root=PARTUUID=%s ro %s" % (in_kernel, root_partuuid, cmdline.strip()))
 
-        self.finalize_chroot(kver)
+        self.finalize_chroot(kver, update_cfg=bool(in_initrd or kver))
 
         log("Result")
         if not self.dry:
@@ -1204,7 +1306,7 @@ class Flasher:
                 pass
             info("machine-id reset (regenerated on first boot)")
 
-    def finalize_chroot(self, kver):
+    def finalize_chroot(self, kver, update_cfg=True):
         """Let the target's own grub/initramfs tooling finish the job (stock-Ubuntu result)."""
         log("Finalizing bootloader from inside the target (chroot)")
         host = platform.machine()
@@ -1234,7 +1336,7 @@ class Flasher:
             "grub-install --target=%(t)s --efi-directory=/boot/efi --bootloader-id=%(b)s --recheck 2>/dev/null || "
             "grub-install --target=%(t)s --efi-directory=/boot/efi --bootloader-id=%(b)s --recheck --no-nvram\n"
             "if [ -n '%(k)s' ]; then update-initramfs -u -k '%(k)s' 2>/dev/null || update-initramfs -c -k '%(k)s' || true; fi\n"
-            "update-grub\n" % {"t": self.grub_target, "b": self.boot_name, "k": kver})
+            "%(u)s" % {"u": "update-grub\n" if update_cfg else "", "t": self.grub_target, "b": self.boot_name, "k": kver})
         env = dict(os.environ, DEBIAN_FRONTEND="noninteractive", DEBCONF_NONINTERACTIVE_SEEN="true")
         cp = sh(["chroot", ROOT_MNT, "/bin/bash", "-c", script], check=False, env=env)
         if cp.returncode == 0:

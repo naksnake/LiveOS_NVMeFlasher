@@ -252,6 +252,16 @@ A `.squashfs` can be chosen like a `.tar.gz` / `.cpio.gz`; put it in the same pa
 4. **Boot a VM (UEFI) with a virtual NVMe first**, flash, and boot the result once.
 5. **Flash.** Before the disk is wiped: checksums, squashfs superblock/xattr table, tool presence, free space. After flashing: EFI loader, `grub.cfg`, every kernel/initrd it references, the new root UUID in `/etc/fstab` are checked and a missing piece makes the run fail instead of producing an unbootable disk.
 
+## Kernel only (squashfs + vmlinuz, no initrd)
+
+A Disk install does not need an initrd when the kernel has NVMe, ext4 and GPT support built in (`CONFIG_BLK_DEV_NVME=y`, `CONFIG_EXT4_FS=y`, `CONFIG_EFI_PARTITION=y`). The payload can then be just `filesystem.squashfs` + the kernel; on the initrd screen pick `none`. The flasher reads the build config embedded in the kernel (CONFIG_IKCONFIG) before anything is wiped and prints either "this kernel boots without an initrd" or, if those drivers are modules and no initrd was chosen, stops with nothing written. A kernel without an embedded config only gets a warning. A kernel-only install gets `root=PARTUUID=...` in `grub.cfg`, and `update-grub` is not run in the chroot, so the entry cannot be replaced by one with `root=UUID=` (which only an initrd can resolve). If the payload also has an initrd it is offered and used as before.
+
+The flasher also warns when the rootfs has no `/lib/modules/<kernel version>` for the chosen kernel, and when the rootfs ships its own `/boot/vmlinuz-*` (that one is used and the payload kernel is ignored).
+
+## Reboot / Shut down
+
+On a live system the normal shutdown can wait forever (e.g. "remove the installation medium, press ENTER", a USB/Ventoy device that will not detach). Reboot and Shut down therefore sync, request a normal `systemctl` job, and after 12 s force it: `systemctl --force`, `reboot -f` / `poweroff -f`, every kernel reboot method (`efi`, `acpi`, `pci`, `kbd`, `triple`), and finally SysRq. The "boot from NVMe" menu forces immediately.
+
 ## Payload lives inside the ISO
 
 The payload (`filesystem.squashfs` or `rootfs.cpio.gz`, kernel, initrd) is always baked into the ISO under `/payload` by `make_iso.sh --payload <folder>`; nothing is read from a second partition. A squashfs is flashed exactly like `rootfs.cpio.gz`: the NVMe is partitioned (ESP + ext4), the root partition is mounted, the archive is unpacked onto it (`unsquashfs` instead of `cpio`), identifiers are refreshed, and GRUB is installed. That is the Disk install, and it is the default for every rootfs type.

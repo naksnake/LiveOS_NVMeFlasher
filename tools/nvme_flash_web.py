@@ -282,7 +282,7 @@ class Handler(BaseHTTPRequestHandler):
             action = body.get("action")
             if action not in ("reboot", "poweroff"):
                 return self.send_json({"error": "bad action"}, 400)
-            subprocess.Popen(["systemctl", action])
+            threading.Thread(target=core.power_now, args=(action,), daemon=True).start()
             return self.send_json({"ok": True})
         self.deny(404, "not found")
 
@@ -418,7 +418,7 @@ async function load(rescan){const j=await api("/api/state?all="+($("all").checke
  const usable=j.disks.filter(d=>!d.live);if(!sel&&usable.length===1){sel=usable[0];$("parts").textContent="Current contents (will be ERASED):\n"+sel.parts}
  if(!sel)$("parts").textContent=usable.length?"(select a disk)":"No usable NVMe disk found.";
  drawDisks();const pr=$("rootfs").value;fill($("rootfs"),j.rootfs,false);if(pr)$("rootfs").value=pr;
- const pi=$("initrd").value;fill($("initrd"),j.initrds,true,"(none - use the initrd inside the rootfs)");
+ const pi=$("initrd").value;fill($("initrd"),j.initrds,true,"(none - kernel only, or the initrd inside the rootfs)");
  const pk=$("kernel").value;fill($("kernel"),j.kernels,true);if(!pr||!j.rootfs.some(r=>r.path===pr))pickKernel();else if(pk){$("kernel").value=pk;if(pi)$("initrd").value=pi}
  $("payloadnote").textContent=`Found ${j.rootfs.length} rootfs, ${j.kernels.length} kernel(s), ${j.initrds.length} initrd(s) (source: /payload in the ISO, or a partition labelled PAYLOAD)`;
  const w=[];if(j.env.missing.length)w.push("Missing tools: "+j.env.missing.join(" ")+"(flashing will fail; install them first)");

@@ -4,6 +4,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -251,6 +252,54 @@ def payload_diagnostics(extra_dirs=()):
         else:
             lines.append("%s : missing" % d)
     return lines
+
+
+def power_now(action, graceful=True, log=print):
+    """reboot / poweroff that cannot get stuck. On a live system the normal shutdown path may wait forever
+    (Ubuntu's 'remove the installation medium, press ENTER', a USB/Ventoy device that will not detach, a
+    service that never stops). Everything is already synced and unmounted here, so escalate:
+    systemctl -> systemctl --force -> <action> -f -> (reboot only) every kernel reboot method -> SysRq.
+    Returns only when nothing worked or NVME_NO_POWER=1 (tests)."""
+    import time
+    if action not in ("reboot", "poweroff"):
+        raise ValueError(action)
+    try:
+        os.sync()
+    except OSError:
+        pass
+    if os.environ.get("NVME_NO_POWER") == "1":
+        return
+
+    def run(cmd, wait):
+        if not shutil.which(cmd[0]):
+            return
+        try:
+            subprocess.call(cmd, stdin=subprocess.DEVNULL, timeout=15)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        time.sleep(wait)                      # still alive after this = that method did not work
+
+    if graceful:
+        run(["systemctl", "--no-block", action], 12)
+    log("normal %s did not finish, forcing it" % action)
+    run(["systemctl", "--force", action], 5)
+    run([action, "-f"], 5)
+    if action == "reboot":
+        for how in ("efi", "acpi", "pci", "kbd", "triple"):          # firmware-specific reset paths
+            try:
+                with open("/sys/kernel/reboot/type", "w") as f:
+                    f.write(how)
+            except OSError:
+                break
+            run(["reboot", "-f"], 4)
+    try:
+        for key in ("s", "u", "b" if action == "reboot" else "o"):    # sync, remount ro, then reset / power off
+            with open("/proc/sysrq-trigger", "w") as f:
+                f.write(key)
+            time.sleep(1)
+    except OSError:
+        pass
+    time.sleep(30)
 
 
 def mount_payload_partitions():

@@ -495,7 +495,7 @@ class UI:
     def screen_initrd(self):
         """A squashfs has no kernel/initrd of its own: choose the initrd that goes with it."""
         st = self.st
-        rows = [("none - use the initrd inside the rootfs", "")] + [(label, "") for _, label in st.initrds]
+        rows = [("none - kernel only (or the initrd inside the rootfs)", "")] + [(label, "") for _, label in st.initrds]
         if not st.initrd_path or not any(p == st.initrd_path for p, _ in st.initrds):
             st.initrd_path = core.nearest_initrd(st.rootfs_path, st.kernel_path, st.initrds)
         cur = next((i for i, (p, _) in enumerate(st.initrds, 1) if p == st.initrd_path), 0)
