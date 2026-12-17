@@ -97,6 +97,7 @@ class State:
         self.rootfs, self.kernels = [], []
         self.rootfs_path = ""
         self.kernel_path = ""
+        self.initrds, self.initrd_path = [], ""
         self.mode = "ram"
         self.boot_name = "ubuntu"
         self.serial = "auto"
@@ -420,8 +421,9 @@ class UI:
                     return "next"
 
     def scan_payload(self):
-        self.st.rootfs, self.st.kernels = plain.scan()
-        self.diag = core.payload_diagnostics(core.mount_payload_partitions())
+        extra = core.mount_payload_partitions()
+        self.st.rootfs, self.st.kernels, self.st.initrds = core.scan_payload(extra, initrds=True)
+        self.diag = core.payload_diagnostics(extra)
 
     def screen_rootfs(self):
         st = self.st
@@ -446,6 +448,7 @@ class UI:
                 if st.rootfs[cur][0] != st.rootfs_path:
                     st.rootfs_path = st.rootfs[cur][0]
                     st.kernel_path = ""
+                    st.initrd_path = ""
                     st.cmdline_touched = False
                 marked = {cur}
                 if act == "enter":
@@ -482,6 +485,28 @@ class UI:
                     self.say("Refused: that kernel is %s but this live OS is %s - boot the %s entry instead." % (a, plain.HOST_ARCH, a))
                     continue
                 st.kernel_path = path
+                marked = {cur}
+                if act == "enter":
+                    if st.rootfs_path.endswith(core.SQUASH_SUFFIXES):
+                        if self.screen_initrd() == "back":
+                            continue
+                    return "next"
+
+    def screen_initrd(self):
+        """A squashfs has no kernel/initrd of its own: choose the initrd that goes with it."""
+        st = self.st
+        rows = [("none - use the initrd inside the rootfs", "")] + [(label, "") for _, label in st.initrds]
+        if not st.initrd_path or not any(p == st.initrd_path for p, _ in st.initrds):
+            st.initrd_path = core.nearest_initrd(st.rootfs_path, st.kernel_path, st.initrds)
+        cur = next((i for i, (p, _) in enumerate(st.initrds, 1) if p == st.initrd_path), 0)
+        marked = {cur}
+        while True:
+            act, cur = self.choose_list(3, "Choose the initrd for %s   (%d found)" % (os.path.basename(st.rootfs_path), len(st.initrds)),
+                                        "ENTER/SPACE choose  ESC back", rows, cur, marked)
+            if act == "back":
+                return "back"
+            if act in ("enter", "space"):
+                st.initrd_path = "" if cur == 0 else st.initrds[cur - 1][0]
                 marked = {cur}
                 if act == "enter":
                     return "next"
@@ -561,7 +586,7 @@ class UI:
                                          "kernel": st.kernel_path, "esp_size": st.esp})
                     err = "" if err.startswith("Please select") else err
                     is_sq = st.rootfs_path.endswith(core.SQUASH_SUFFIXES)
-                    if (st.mode == "live" or (st.mode == "ram" and is_sq)) and not core.find_initrd(st.rootfs_path, st.kernel_path):
+                    if (st.mode == "live" or (st.mode == "ram" and is_sq)) and not st.initrd_path:
                         err = "Live boot needs an initrd next to the squashfs / kernel."
                     elif st.mode == "ram" and not is_sq and not st.rootfs_path.endswith((".cpio.gz", ".gz.cpio")):
                         err = "RAM boot needs a .cpio.gz rootfs - switch Mode or choose another rootfs."
@@ -617,7 +642,8 @@ class UI:
                 y += 1
             y = max(y + 1, h - 13)
             self.put(y, 2, "rootfs : %s" % os.path.basename(st.rootfs_path))
-            self.put(y + 1, 2, "kernel : %s" % (os.path.basename(st.kernel_path) if st.kernel_path else "(inside the rootfs)"))
+            self.put(y + 1, 2, "kernel : %s%s" % (os.path.basename(st.kernel_path) if st.kernel_path else "(inside the rootfs)",
+                                                  ("     initrd: %s" % (os.path.basename(st.initrd_path) or "-")) if st.rootfs_path.endswith(core.SQUASH_SUFFIXES) else ""))
             self.put(y + 2, 2, "mode   : %s     boot entry: %s" % ({"ram": "RAM boot", "live": "Live squashfs"}.get(st.mode, "Disk install"), st.boot_name))
             prev = preview_cmdline(st.mode, st.serial, st.extra, self.karch(), st.rootfs_path.endswith(core.SQUASH_SUFFIXES))
             self.put(y + 3, 2, "cmdline: %s" % prev[: w - 12], self.A_OK)
@@ -642,7 +668,7 @@ class UI:
         st.results = []
         opts_base = {"mode": st.mode, "boot_name": st.boot_name, "rootfs": st.rootfs_path, "kernel": st.kernel_path,
                      "arch": "auto", "esp_size": st.esp, "serial": st.serial, "cmdline": st.extra,
-                     "initrd": core.find_initrd(st.rootfs_path, st.kernel_path) if st.rootfs_path.endswith(core.SQUASH_SUFFIXES) else ""}
+                     "initrd": st.initrd_path if st.rootfs_path.endswith(core.SQUASH_SUFFIXES) else ""}
         stages = core.stages_for(st.mode, st.rootfs_path)
         total = len(disks)
         aborted = False

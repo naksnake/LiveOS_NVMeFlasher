@@ -136,11 +136,12 @@ def disk_json(d):
 
 def state(show_all, rescan):
     extra = core.mount_payload_partitions() if rescan else []
-    rootfs, kernels = core.scan_payload(extra)
+    rootfs, kernels, initrds = core.scan_payload(extra, initrds=True)
     disks = core.list_disks(show_all)
     return {
         "disks": [disk_json(d) for d in disks],
         "rootfs": [{"path": p, "label": l} for p, l in rootfs],
+        "initrds": [{"path": p, "label": l} for p, l in initrds],
         "kernels": [{"path": p, "label": l, "arch": core.detect_arch(BACKEND_MOD, p)} for p, l in kernels],
         "env": env_check(),
         "backend": bool(BACKEND),
@@ -157,7 +158,7 @@ def check_start(body):
         "boot_name": str(body.get("boot_name", "")).strip(),
         "rootfs": str(body.get("rootfs", "")),
         "kernel": str(body.get("kernel", "")),
-        "initrd": "",
+        "initrd": str(body.get("initrd", "")),
         "arch": body.get("arch", "auto"),
         "esp_size": str(body.get("esp_size", "")).strip(),
         "serial": str(body.get("serial", "")).strip(),
@@ -166,7 +167,10 @@ def check_start(body):
     if opts["mode"] not in ("ram", "disk", "live"):
         return opts, dry, False, "Invalid mode."
     if opts["rootfs"].endswith(core.SQUASH_SUFFIXES):
-        opts["initrd"] = core.find_initrd(opts["rootfs"], opts["kernel"])
+        if not opts["initrd"]:
+            opts["initrd"] = core.find_initrd(opts["rootfs"], opts["kernel"])
+    else:
+        opts["initrd"] = ""
     err = core.validate(opts)
     if err:
         return opts, dry, False, err
@@ -343,7 +347,8 @@ dialog::backdrop{background:rgba(0,0,0,.55)}.parts{white-space:pre;font:12.5px u
 </section>
 
 <section><h2>2. Choose the rootfs and vmlinuz to flash</h2>
- <div class="grid"><span>rootfs</span><select id="rootfs"></select><span>vmlinuz</span><select id="kernel"></select></div>
+ <div class="grid"><span>rootfs</span><select id="rootfs"></select><span>vmlinuz</span><select id="kernel"></select>
+  <span>initrd</span><select id="initrd"></select></div>
  <div class="mut" id="payloadnote" style="margin-top:6px"></div>
 </section>
 
@@ -394,8 +399,8 @@ function drawDisks(){const tb=$("disks");tb.innerHTML="";
   tr.innerHTML=`<td><input type="radio" ${sel&&sel.path===d.path?"checked":""} ${d.live?"disabled":""}></td><td>${esc(d.path)}</td><td>${esc(d.size_h)}</td><td>${esc(d.model)}</td><td>${esc(d.serial)}</td><td class="${d.live?"bad":""}">${esc(state)}</td>`;
   if(!d.live)tr.onclick=()=>{sel=d;drawDisks();$("parts").textContent="Current contents (will be ERASED):\n"+d.parts};tb.appendChild(tr)})}
 
-function fill(sel_,items,withNone){sel_.innerHTML="";
- if(withNone){const o=document.createElement("option");o.value="";o.textContent="(none - use the kernel inside the rootfs)";sel_.appendChild(o)}
+function fill(sel_,items,withNone,noneText){sel_.innerHTML="";
+ if(withNone){const o=document.createElement("option");o.value="";o.textContent=noneText||"(none - use the kernel inside the rootfs)";sel_.appendChild(o)}
  items.forEach(i=>{const o=document.createElement("option");o.value=i.path;o.textContent=i.label+(i.arch?"  ["+i.arch+"]":"");sel_.appendChild(o)})}
 
 function guess(){const r=$("rootfs").value,k=$("kernel").value;
@@ -405,22 +410,24 @@ function modeNote(){const m=document.querySelector("input[name=mode]:checked").v
  :m==="live"?"Live squashfs: ESP (1 GiB) holds GRUB + vmlinuz + initrd; the rest is an ext4 LIVE partition holding filesystem.squashfs. The initrd flavour (casper / live-boot / dracut) is detected automatically."
  :"Disk install: if the rootfs already has /boot/vmlinuz-*, its own kernel is used; your chosen vmlinuz (and the initrd next to a squashfs) is copied only when the rootfs has no kernel. cpio does not preserve xattr/ACL, so .tar.gz or .squashfs is recommended."}
 function pickKernel(){const r=$("rootfs").value;if(!r)return;const dir=r.substring(0,r.lastIndexOf("/"));
- const same=S.kernels.find(k=>k.path.substring(0,k.path.lastIndexOf("/"))===dir)||S.kernels[0];$("kernel").value=same?same.path:""}
+ const same=S.kernels.find(k=>k.path.substring(0,k.path.lastIndexOf("/"))===dir)||S.kernels[0];$("kernel").value=same?same.path:"";
+ const ini=S.initrds.find(k=>k.path.substring(0,k.path.lastIndexOf("/"))===dir)||S.initrds[0];$("initrd").value=ini?ini.path:""}
 
 async function load(rescan){const j=await api("/api/state?all="+($("all").checked?1:0)+"&rescan="+(rescan?1:0));S=j;
  const keep=sel&&j.disks.find(d=>d.path===sel.path&&!d.live);sel=keep||null;
  const usable=j.disks.filter(d=>!d.live);if(!sel&&usable.length===1){sel=usable[0];$("parts").textContent="Current contents (will be ERASED):\n"+sel.parts}
  if(!sel)$("parts").textContent=usable.length?"(select a disk)":"No usable NVMe disk found.";
  drawDisks();const pr=$("rootfs").value;fill($("rootfs"),j.rootfs,false);if(pr)$("rootfs").value=pr;
- const pk=$("kernel").value;fill($("kernel"),j.kernels,true);if(!pr||!j.rootfs.some(r=>r.path===pr))pickKernel();else if(pk)$("kernel").value=pk;
- $("payloadnote").textContent=`Found ${j.rootfs.length} rootfs, ${j.kernels.length} kernel(s) (source: /payload in the ISO, or a partition labelled PAYLOAD)`;
+ const pi=$("initrd").value;fill($("initrd"),j.initrds,true,"(none - use the initrd inside the rootfs)");
+ const pk=$("kernel").value;fill($("kernel"),j.kernels,true);if(!pr||!j.rootfs.some(r=>r.path===pr))pickKernel();else if(pk){$("kernel").value=pk;if(pi)$("initrd").value=pi}
+ $("payloadnote").textContent=`Found ${j.rootfs.length} rootfs, ${j.kernels.length} kernel(s), ${j.initrds.length} initrd(s) (source: /payload in the ISO, or a partition labelled PAYLOAD)`;
  const w=[];if(j.env.missing.length)w.push("Missing tools: "+j.env.missing.join(" ")+"(flashing will fail; install them first)");
  if(!j.backend)w.push("nvme_rootfs.py not found");
  $("envwarn").style.display=w.length?"block":"none";$("envwarn").textContent=w.join("; ");
  if(!document.querySelector("input[name=mode]:checked"))guess();modeNote()}
 
 function opts(extra){return Object.assign({device:sel?sel.path:"",mode:document.querySelector("input[name=mode]:checked").value,
- boot_name:$("bootname").value,rootfs:$("rootfs").value,kernel:$("kernel").value,arch:$("arch").value,esp_size:$("esp").value,
+ boot_name:$("bootname").value,rootfs:$("rootfs").value,kernel:$("kernel").value,initrd:$("initrd").value,arch:$("arch").value,esp_size:$("esp").value,
  serial:$("serial").value,cmdline:$("cmdline").value,verify:$("verify").checked},extra||{})}
 
 function busy(b){["dry","go","reboot","poweroff"].forEach(i=>$(i).disabled=b);$("cancel").disabled=!b}

@@ -285,14 +285,21 @@ def find_payload_debs():
     return debs
 
 
-def scan_payload(extra_dirs=()):
-    """-> (rootfs_list, kernel_list); each item (path, label)."""
+def is_initrd_name(name):
+    low = name.lower()
+    return (("initrd" in low or "initramfs" in low) and not low.endswith(ROOTFS_SUFFIXES)
+            and not low.endswith((".deb", ".txt", ".md5", ".sha256", ".sig")))
+
+
+def scan_payload(extra_dirs=(), initrds=False):
+    """-> (rootfs_list, kernel_list) or, with initrds=True, (rootfs, kernels, initrds); items are (path, label).
+    The same file reachable through several mounts (/cdrom, /run/live/medium, a second ISO mount) is listed once."""
     roots, seen = [], set()
     for d in list(PAYLOAD_DIRS) + list(extra_dirs) + mounted_payload_dirs():
         if d and os.path.isdir(d) and os.path.realpath(d) not in seen:
             seen.add(os.path.realpath(d))
             roots.append(d)
-    rootfs, kernels = [], []
+    rootfs, kernels, inits, ids = [], [], [], set()
     for base in roots:
         for cur, dirs, files in os.walk(base):
             depth = cur[len(base):].count(os.sep)
@@ -301,15 +308,32 @@ def scan_payload(extra_dirs=()):
             for f in sorted(files):
                 p = os.path.join(cur, f)
                 try:
-                    size = os.path.getsize(p)
+                    st = os.stat(p)
                 except OSError:
                     continue
-                label = "%s  (%s)" % (os.path.relpath(p, base), human(size))
-                if f.endswith(ROOTFS_SUFFIXES):
-                    rootfs.append((p, label))
-                elif "vmlinuz" in f or f in ("Image", "Image.gz"):
-                    kernels.append((p, label))
-    return rootfs, kernels
+                kind = ("rootfs" if f.endswith(ROOTFS_SUFFIXES) else
+                        "kernel" if ("vmlinuz" in f or f in ("Image", "Image.gz")) else
+                        "initrd" if is_initrd_name(f) else "")
+                if not kind:
+                    continue
+                ident = (st.st_dev, st.st_ino) if st.st_ino else (f, st.st_size)
+                if ident in ids or (kind, f, st.st_size) in ids:
+                    continue
+                ids.add(ident)
+                ids.add((kind, f, st.st_size))                 # same name+size from another medium counts as the same file
+                item = (p, "%s  (%s)" % (os.path.relpath(p, base), human(st.st_size)))
+                {"rootfs": rootfs, "kernel": kernels, "initrd": inits}[kind].append(item)
+    return (rootfs, kernels, inits) if initrds else (rootfs, kernels)
+
+
+def nearest_initrd(rootfs_path, kernel_path, initrds):
+    """Prefer the initrd next to the kernel, then next to the rootfs, then the first one."""
+    for ref in (kernel_path, rootfs_path):
+        d = os.path.dirname(ref) if ref else ""
+        for p, _ in initrds:
+            if d and os.path.dirname(p) == d:
+                return p
+    return initrds[0][0] if initrds else ""
 
 
 def guess_mode(rootfs_path, kernel_path):
