@@ -253,6 +253,25 @@ def payload_diagnostics(extra_dirs=()):
     return lines
 
 
+def mount_ventoy_payload():
+    """Ventoy keeps ISOs on a big exFAT/NTFS partition labelled 'Ventoy'. A folder /payload there is used
+    directly, so the payload does not have to be baked into (or read back through) the ISO."""
+    found = []
+    for label in ("Ventoy", "VENTOY"):
+        dev = run_out(["blkid", "-L", label]).strip()
+        if not dev:
+            continue
+        mp = "/mnt/payload-ventoy"
+        if subprocess.run(["mountpoint", "-q", mp]).returncode != 0:
+            os.makedirs(mp, exist_ok=True)
+            if subprocess.run(["mount", "-o", "ro", dev, mp], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+                continue
+        found.append(os.path.join(mp, "payload"))             # only /payload, never the ISOs next to it
+        break
+    return found
+
+
 def mount_payload_partitions():
     """Mount (read-only) partitions labelled PAYLOAD so their files can be offered."""
     mounted = []
@@ -267,6 +286,7 @@ def mount_payload_partitions():
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
                 continue
         mounted.append(mp)
+    mounted += mount_ventoy_payload()
     mounted += mount_boot_iso()
     return mounted
 

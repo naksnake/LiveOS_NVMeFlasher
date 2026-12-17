@@ -251,3 +251,10 @@ A `.squashfs` can be chosen like a `.tar.gz` / `.cpio.gz`; put it in the same pa
 3. **Build the ISO** with `make_iso.sh --payload <folder>`. The build fails if tools cannot be bundled, and after writing the ISO every payload file is read back and compared byte for byte; on any difference the ISO is deleted.
 4. **Boot a VM (UEFI) with a virtual NVMe first**, flash, and boot the result once.
 5. **Flash.** Before the disk is wiped: checksums, squashfs superblock/xattr table, tool presence, free space. After flashing: EFI loader, `grub.cfg`, every kernel/initrd it references, the new root UUID in `/etc/fstab` are checked and a missing piece makes the run fail instead of producing an unbootable disk.
+
+## Ventoy USB sticks
+
+Ventoy copies the ISO as an ordinary file onto its exFAT/NTFS partition and boots it from there, so there is no `dd` step to verify. Two things follow:
+
+- **Check the ISO file itself.** Compare its sha256 on another PC with the one of the build, or press `Ctrl+H` in the Ventoy boot menu to have Ventoy print the checksums. A 2.7 GB+ file copied to exFAT with a cheap stick, a fast-removal setting or an unsafe eject is the usual cause of a damaged tail (a squashfs keeps its xattr table in the last bytes).
+- **Preferred: keep the payload outside the ISO.** Create a folder `payload` on the big Ventoy partition and put `filesystem.squashfs`, the kernel, the initrd and `SHA256SUMS` there. The flasher mounts the partition labelled `Ventoy` read-only and lists `/payload` from it, so the ISO stays small and a payload change needs no ISO rebuild. The checksum file is verified before the disk is wiped.
