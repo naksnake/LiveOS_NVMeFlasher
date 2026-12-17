@@ -199,6 +199,60 @@ def list_disks(show_all=False):
     return [d for d in disks if show_all or d.is_nvme()]
 
 
+DATA_FSTYPES = ("iso9660", "udf", "vfat", "exfat", "ext4", "ext3", "ext2", "ntfs", "ntfs3", "fuseblk", "btrfs", "xfs")
+SKIP_MOUNTS = ("/", "/boot", "/boot/efi", "/usr", "/var", "/home", "/run", "/dev", "/proc", "/sys", "/tmp")
+
+
+def mounted_payload_dirs():
+    """<mountpoint>/payload for every mounted data filesystem (boot ISO, USB sticks, data partitions)."""
+    dirs = []
+    try:
+        lines = open("/proc/mounts").read().splitlines()
+    except OSError:
+        return dirs
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3 or parts[2] not in DATA_FSTYPES:
+            continue
+        mp = parts[1].replace("\\040", " ")
+        if mp in SKIP_MOUNTS or mp.startswith(("/run/user", "/snap", "/sys", "/proc")):
+            continue
+        dirs.append(os.path.join(mp, "payload"))
+    return dirs
+
+
+def mount_boot_iso():
+    """The ISO may not be mounted (booted with toram / from RAM): mount iso9660/udf devices read-only."""
+    mounted = []
+    for dev in run_out(["blkid", "-t", "TYPE=iso9660", "-o", "device"]).split() + \
+               run_out(["blkid", "-t", "TYPE=udf", "-o", "device"]).split():
+        mp = "/mnt/payload-iso-" + os.path.basename(dev)
+        if subprocess.run(["mountpoint", "-q", mp]).returncode != 0:
+            os.makedirs(mp, exist_ok=True)
+            if subprocess.run(["mount", "-o", "ro", dev, mp], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode != 0:
+                continue
+        mounted.append(os.path.join(mp, "payload"))
+    return mounted
+
+
+def payload_diagnostics(extra_dirs=()):
+    """Human-readable lines: which places were searched and what is in them."""
+    lines = []
+    for d in list(PAYLOAD_DIRS) + list(extra_dirs) + mounted_payload_dirs():
+        if not d:
+            continue
+        if os.path.isdir(d):
+            try:
+                n = len(os.listdir(d))
+            except OSError:
+                n = -1
+            lines.append("%s : %s" % (d, "%d entries" % n if n >= 0 else "unreadable"))
+        else:
+            lines.append("%s : missing" % d)
+    return lines
+
+
 def mount_payload_partitions():
     """Mount (read-only) partitions labelled PAYLOAD so their files can be offered."""
     mounted = []
@@ -213,13 +267,14 @@ def mount_payload_partitions():
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
                 continue
         mounted.append(mp)
+    mounted += mount_boot_iso()
     return mounted
 
 
 def scan_payload(extra_dirs=()):
     """-> (rootfs_list, kernel_list); each item (path, label)."""
     roots, seen = [], set()
-    for d in list(PAYLOAD_DIRS) + list(extra_dirs):
+    for d in list(PAYLOAD_DIRS) + list(extra_dirs) + mounted_payload_dirs():
         if d and os.path.isdir(d) and os.path.realpath(d) not in seen:
             seen.add(os.path.realpath(d))
             roots.append(d)

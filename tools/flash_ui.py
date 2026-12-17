@@ -112,6 +112,7 @@ class UI:
         self.st = State()
         self.msg = ("", 0)
         self.missing = missing_tools()
+        self.diag = []
         curses.curs_set(0)
         scr.keypad(True)
         self.colors = curses.has_colors()
@@ -302,7 +303,9 @@ class UI:
             visible = max(1, avail // per)
             first = max(0, min(cursor - visible + 1, len(rows) - visible)) if cursor >= visible else 0
             if not rows:
-                self.put(top + 1, 3, "(nothing found)", self.A_DIM)
+                self.put(top + 1, 3, "(nothing found)  searched:", self.A_DIM)
+                for n, line in enumerate(self.diag[: max(0, avail - 3)]):
+                    self.put(top + 2 + n, 5, line[: w - 7], self.A_DIM)
             for i in range(first, min(len(rows), first + visible)):
                 y = top + (i - first) * per
                 line1, line2 = rows[i]
@@ -409,6 +412,7 @@ class UI:
 
     def scan_payload(self):
         self.st.rootfs, self.st.kernels = plain.scan()
+        self.diag = core.payload_diagnostics(core.mount_payload_partitions())
 
     def screen_rootfs(self):
         st = self.st
