@@ -284,14 +284,17 @@ fi
 pfail=0
 payload_src=()
 if [ -n "$payload" ]; then
-    while IFS= read -r -d '' f; do payload_src+=("$f|/payload/${f#"$payload"/}"); done < <(find "$payload" -type f -print0)
+    pabs="$(cd "$payload" && pwd)"
+    while IFS= read -r -d '' f; do rel="${f#./}"; payload_src+=("$pabs/$rel|/payload/$rel"); done < <(cd "$payload" && find . -type f -print0)
 fi
 for f in "${rootfs_files[@]}" "${kernel_files[@]}"; do payload_src+=("$f|/payload/$(basename "$f")"); done
 for pair in "${payload_src[@]}"; do
     src="${pair%%|*}"; dst="${pair#*|}"
     rm -f "$tmp/readback"
     xo -osirrox on -indev "$out" -extract "$dst" "$tmp/readback" >/dev/null || true
-    if [ -f "$tmp/readback" ] && cmp -s "$src" "$tmp/readback"; then
+    if [ ! -f "$tmp/readback" ]; then
+        echo "  FAIL: $dst could not be found in the ISO (path problem or no space left in $tmp)"; pfail=1
+    elif cmp -s "$src" "$tmp/readback"; then
         echo "  OK: $dst identical to the source ($(du -h "$src" | cut -f1))"
     else
         echo "  FAIL: $dst in the ISO differs from $src (corrupt or truncated)"; pfail=1
