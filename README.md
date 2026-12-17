@@ -252,20 +252,22 @@ A `.squashfs` can be chosen like a `.tar.gz` / `.cpio.gz`; put it in the same pa
 4. **Boot a VM (UEFI) with a virtual NVMe first**, flash, and boot the result once.
 5. **Flash.** Before the disk is wiped: checksums, squashfs superblock/xattr table, tool presence, free space. After flashing: EFI loader, `grub.cfg`, every kernel/initrd it references, the new root UUID in `/etc/fstab` are checked and a missing piece makes the run fail instead of producing an unbootable disk.
 
+## Payload lives inside the ISO
+
+The payload (`filesystem.squashfs` or `rootfs.cpio.gz`, kernel, initrd) is always baked into the ISO under `/payload` by `make_iso.sh --payload <folder>`; nothing is read from a second partition. A squashfs is flashed exactly like `rootfs.cpio.gz`: the NVMe is partitioned (ESP + ext4), the root partition is mounted, the archive is unpacked onto it (`unsquashfs` instead of `cpio`), identifiers are refreshed, and GRUB is installed. That is the Disk install, and it is the default for every rootfs type.
+
+`make_iso.sh` also writes `/payload/SHA256SUMS` into the ISO (a `SHA256SUMS` you put in the payload folder is kept). Before anything is erased the flasher verifies every input against it, re-reading a mismatch up to 3 times, so a payload that got damaged on the way can never reach the NVMe.
+
 ## Ventoy USB sticks
 
-Ventoy copies the ISO as an ordinary file onto its exFAT/NTFS partition and boots it from there, so there is no `dd` step to verify. Two things follow:
-
-- **Check the ISO file itself.** Compare its sha256 on another PC with the one of the build, or press `Ctrl+H` in the Ventoy boot menu to have Ventoy print the checksums. A 2.7 GB+ file copied to exFAT with a cheap stick, a fast-removal setting or an unsafe eject is the usual cause of a damaged tail (a squashfs keeps its xattr table in the last bytes).
-- **Preferred: keep the payload outside the ISO.** Create a folder `payload` on the big Ventoy partition and put `filesystem.squashfs`, the kernel, the initrd and `SHA256SUMS` there. The flasher mounts the partition labelled `Ventoy` read-only and lists `/payload` from it, so the ISO stays small and a payload change needs no ISO rebuild. The checksum file is verified before the disk is wiped.
+Ventoy copies the ISO as an ordinary file onto its exFAT/NTFS partition and boots it from there, so there is no `dd` step to verify. Check the ISO file itself: compare its sha256 on another PC with the one of the build, or press `Ctrl+H` in the Ventoy boot menu to have Ventoy print the checksums. A 2.7 GB+ file copied to exFAT with a cheap stick, a fast-removal setting or an unsafe eject is the usual cause of a damaged tail (a squashfs keeps its xattr table in the last bytes).
 
 ## "Works in QEMU, fails on the real machine"
 
-QEMU reads the ISO file directly; a real machine reads it through the USB stick (and, with Ventoy, through its device-mapper view of the ISO file). If the same ISO gives a damaged squashfs only on hardware, the data is being corrupted on the way. Before the disk is wiped the flasher now (1) reads the head/tail of every input twice with the page cache dropped and stops if the bytes differ, (2) prints kernel I/O / USB reset messages, (3) verifies `SHA256SUMS`, and (4) checks the squashfs superblock and xattr table.
+QEMU reads the ISO file directly; a real machine reads it through the USB stick (and, with Ventoy, through its device-mapper view of the ISO file). If the same ISO gives a damaged squashfs only on hardware, the data is being corrupted on the way. Before the disk is wiped the flasher (1) reads the head/tail of every input twice with the page cache dropped and stops if the bytes differ, (2) prints kernel I/O / USB reset messages, (3) verifies `/payload/SHA256SUMS` (3 reads), and (4) checks the squashfs superblock and xattr table.
 
-How to remove the cause for good:
+How to remove the cause:
 
-1. Keep the payload on its own partition, not inside the ISO: a folder `payload` on the Ventoy data partition, or a second stick labelled `PAYLOAD` (ext4/exFAT), plus `SHA256SUMS`.
-2. Use a USB 3 stick that is known good, plugged directly into a rear/motherboard port (no hub); check with `sha256sum` on another PC, and eject safely after copying.
-3. Rebuild the squashfs with `-no-xattrs` if you do not need file capabilities; this removes the damaged-table failure mode entirely.
-4. Test without touching the NVMe: `sudo ./nvme_rootfs.py --dry-run --device /dev/nvme0n1 --mode disk --rootfs /cdrom/payload/filesystem.squashfs --kernel ... --initrd ...`.
+1. Use a USB 3 stick that is known good, plugged directly into a rear/motherboard port (no hub); verify the ISO with `sha256sum` on another PC, re-write the stick, and eject safely.
+2. Rebuild the squashfs with `-no-xattrs` if you do not need file capabilities; this removes the damaged-table failure mode entirely.
+3. Test without touching the NVMe: `sudo ./nvme_rootfs.py --dry-run --device /dev/nvme0n1 --mode disk --rootfs /cdrom/payload/filesystem.squashfs --kernel ... --initrd ...`.

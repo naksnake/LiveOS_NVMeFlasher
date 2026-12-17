@@ -219,6 +219,19 @@ fi
 for f in "${rootfs_files[@]}" "${kernel_files[@]}"; do
     pmaps+=(-map "$f" "/payload/$(basename "$f")")
 done
+# SHA256SUMS inside the ISO: the flasher verifies every file against it before the disk is wiped, so a
+# payload that was damaged on the USB stick can never reach the NVMe. A SHA256SUMS you supply is kept.
+if [ -z "$payload" ] || [ ! -e "$payload/SHA256SUMS" ]; then
+    echo "==> Writing /payload/SHA256SUMS"
+    : > "$tmp/SHA256SUMS"
+    if [ -n "$payload" ]; then
+        (cd "$payload" && find . -type f -print0 | sort -z | xargs -0 -r sha256sum | sed 's#  \./#  #') >> "$tmp/SHA256SUMS"
+    fi
+    for f in "${rootfs_files[@]}" "${kernel_files[@]}"; do
+        (cd "$(dirname "$f")" && sha256sum "$(basename "$f")") >> "$tmp/SHA256SUMS"
+    done
+    pmaps+=(-map "$tmp/SHA256SUMS" /payload/SHA256SUMS)
+fi
 if [ -n "$default_cmdline" ]; then
     printf '%s\n' "$default_cmdline" > "$tmp/cmdline.txt"
     pmaps+=(-map "$tmp/cmdline.txt" /payload/cmdline.txt)

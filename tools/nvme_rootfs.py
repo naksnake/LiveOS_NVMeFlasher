@@ -606,7 +606,7 @@ class Flasher:
             if sample(path, size) != first:
                 self.show_io_errors()
                 die("%s reads back DIFFERENT bytes each time: the boot medium or its USB port/cable is unreliable. "
-                    "Use another USB stick/port, or put the payload on a separate reliable partition. Nothing was written."
+                    "Re-write the USB stick, or use another stick/port. Nothing was written."
                     % os.path.basename(path))
         info("read stability OK (head/tail of every input read twice, identical)")
 
@@ -620,8 +620,11 @@ class Flasher:
             info("kernel: " + l.strip())
 
     def verify_checksums(self):
-        """If SHA256SUMS / <file>.sha256 sits next to an input file, verify it BEFORE the disk is touched."""
+        """Verify SHA256SUMS / <file>.sha256 (the ISO carries /payload/SHA256SUMS) BEFORE the disk is touched.
+        A mismatch is re-read up to 3 times with the page cache dropped: a one-off USB read glitch is
+        then healed, while a file that is really damaged still stops the run with nothing written."""
         import hashlib
+        missing = []
         for path in [self.rootfs, self.kernel, self.initrd]:
             if not path or not os.path.isfile(path):
                 continue
@@ -640,14 +643,32 @@ class Flasher:
                 if want:
                     break
             if not want:
+                missing.append(name)
                 continue
-            h = hashlib.sha256()
-            with open(path, "rb") as f:
-                for chunk in iter(lambda: f.read(8 << 20), b""):
-                    h.update(chunk)
-            if h.hexdigest() != want:
-                die("checksum mismatch for %s (expected %s, got %s). The file is damaged; nothing was written." % (name, want, h.hexdigest()))
+            got = None
+            for attempt in (1, 2, 3):
+                h = hashlib.sha256()
+                with open(path, "rb") as f:
+                    for chunk in iter(lambda: f.read(8 << 20), b""):
+                        h.update(chunk)
+                got = h.hexdigest()
+                if got == want:
+                    break
+                info("checksum mismatch for %s (attempt %d/3), re-reading" % (name, attempt))
+                self.show_io_errors()
+                try:
+                    os.sync()
+                    with open("/proc/sys/vm/drop_caches", "w") as f:
+                        f.write("3\n")
+                except OSError:
+                    pass
+            if got != want:
+                die("checksum mismatch for %s (expected %s, got %s) in 3 reads. The copy on the boot medium is damaged "
+                    "(bad ISO write or an unreliable USB stick/port). Nothing was written." % (name, want, got))
             info("checksum OK: %s" % name)
+        if missing:
+            info("WARNING: no checksum for %s (rebuild the ISO with the current remaster_iso.sh to embed /payload/SHA256SUMS)"
+                 % ", ".join(missing))
 
     def verify_boot_files(self, root, efi_dir, label):
         """After flashing: prove the pieces the firmware and GRUB need are really on the disk."""
