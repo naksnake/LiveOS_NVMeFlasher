@@ -19,7 +19,8 @@ PAYLOAD_DIRS = [
     "/mnt/payload",
 ]
 PAYLOAD_LABELS = ("PAYLOAD", "NVMEPAYLOAD")           # extra USB partition holding the files
-ROOTFS_SUFFIXES = (".cpio.gz", ".gz.cpio", ".tar.gz", ".tgz")
+SQUASH_SUFFIXES = (".squashfs", ".sqsh", ".sfs")
+ROOTFS_SUFFIXES = (".cpio.gz", ".gz.cpio", ".tar.gz", ".tgz") + SQUASH_SUFFIXES
 
 # (substring of a backend "==> " line, progress %, label) in the order the backend prints them
 STAGES_DISK = [
@@ -35,6 +36,16 @@ STAGES_DISK = [
     ("Writing /boot/grub/grub.cfg", 88, "Writing grub.cfg"),
     ("Finalizing bootloader", 92, "Finalizing bootloader in chroot"),
     ("Result", 98, "Wrapping up"),
+]
+STAGES_LIVE = [
+    ("Releasing anything", 5, "Releasing disk usage"),
+    ("Wiping signatures", 10, "Wiping old data / creating GPT"),
+    ("Formatting", 20, "Formatting partitions"),
+    ("Mounting ESP", 30, "Mounting ESP"),
+    ("Installing GRUB", 40, "Installing GRUB"),
+    ("Copying kernel and initrd", 50, "Copying vmlinuz + initrd to ESP"),
+    ("Copying filesystem.squashfs", 55, "Copying filesystem.squashfs (slowest)"),
+    ("Writing grub.cfg", 95, "Writing grub.cfg"),
 ]
 STAGES_RAM = [
     ("Releasing anything", 5, "Releasing disk usage"),
@@ -210,13 +221,15 @@ def scan_payload(extra_dirs=()):
                 label = "%s  (%s)" % (os.path.relpath(p, base), human(size))
                 if f.endswith(ROOTFS_SUFFIXES):
                     rootfs.append((p, label))
-                elif f.startswith("vmlinuz") or f in ("Image", "Image.gz"):
+                elif "vmlinuz" in f or f in ("Image", "Image.gz"):
                     kernels.append((p, label))
     return rootfs, kernels
 
 
 def guess_mode(rootfs_path, kernel_path):
-    """cpio.gz + vmlinuz -> ram boot; tar.gz -> persistent disk install."""
+    """squashfs -> live boot; cpio.gz + vmlinuz -> ram boot; tar.gz -> persistent disk install."""
+    if rootfs_path and rootfs_path.endswith(SQUASH_SUFFIXES):
+        return "live"
     if rootfs_path and rootfs_path.endswith((".tar.gz", ".tgz")):
         return "disk"
     if rootfs_path and kernel_path:
@@ -233,6 +246,24 @@ def nearest_kernel(rootfs_path, kernels):
     return kernels[0][0] if kernels else ""
 
 
+def find_initrd(rootfs_path, kernel_path=""):
+    """initrd / initramfs file next to the chosen rootfs or kernel ('' if none)."""
+    dirs = []
+    for p in (rootfs_path, kernel_path):
+        if p and os.path.dirname(p) not in dirs:
+            dirs.append(os.path.dirname(p))
+    for d in dirs:
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for n in names:
+            low = n.lower()
+            if ("initrd" in low or "initramfs" in low) and os.path.isfile(os.path.join(d, n)):
+                return os.path.join(d, n)
+    return ""
+
+
 def build_command(backend, opts, dry_run):
     cmd = [sys.executable, backend,
            "--device", opts["device"],
@@ -242,6 +273,8 @@ def build_command(backend, opts, dry_run):
            "--yes"]
     if opts.get("kernel"):
         cmd += ["--kernel", opts["kernel"]]
+    if opts.get("initrd"):
+        cmd += ["--initrd", opts["initrd"]]
     if opts.get("arch") in ("x86_64", "arm64"):
         cmd += ["--arch", opts["arch"]]
     if opts.get("esp_size"):
@@ -264,7 +297,17 @@ def validate(opts):
     if not opts.get("rootfs") or not os.path.isfile(opts["rootfs"]):
         return "rootfs file not found; please choose or browse."
     if not opts["rootfs"].endswith(ROOTFS_SUFFIXES):
-        return "rootfs must be .cpio.gz or .tar.gz."
+        return "rootfs must be .cpio.gz, .tar.gz or .squashfs."
+    is_sq = opts["rootfs"].endswith(SQUASH_SUFFIXES)
+    if opts["mode"] == "live" and not is_sq:
+        return "Live mode needs a .squashfs rootfs."
+    if is_sq and opts["mode"] != "live":
+        return "A .squashfs rootfs needs Live mode."
+    if opts["mode"] == "live":
+        if not opts.get("kernel") or not os.path.isfile(opts["kernel"]):
+            return "Live mode requires a vmlinuz."
+        if not opts.get("initrd") or not os.path.isfile(opts["initrd"]):
+            return "Live mode requires an initrd (put it next to the squashfs)."
     if opts["mode"] == "ram":
         if not opts["rootfs"].endswith((".cpio.gz", ".gz.cpio")):
             return "RAM mode needs a .cpio.gz rootfs."

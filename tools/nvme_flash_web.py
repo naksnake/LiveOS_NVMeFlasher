@@ -85,7 +85,7 @@ BACKEND_MOD = core.load_backend(BACKEND)
 
 def run_job(opts, dry, verify):
     try:
-        if verify and not dry:
+        if verify and not dry and opts["mode"] != "live":
             JOB.add("==> Verifying rootfs gzip integrity\n")
             tool = "pigz" if shutil.which("pigz") else "gzip"
             rc = subprocess.run([tool, "-t", opts["rootfs"]], stdin=subprocess.DEVNULL).returncode
@@ -157,13 +157,16 @@ def check_start(body):
         "boot_name": str(body.get("boot_name", "")).strip(),
         "rootfs": str(body.get("rootfs", "")),
         "kernel": str(body.get("kernel", "")),
+        "initrd": "",
         "arch": body.get("arch", "auto"),
         "esp_size": str(body.get("esp_size", "")).strip(),
         "serial": str(body.get("serial", "")).strip(),
         "cmdline": str(body.get("cmdline", "")).strip(),
     }
-    if opts["mode"] not in ("ram", "disk"):
+    if opts["mode"] not in ("ram", "disk", "live"):
         return opts, dry, False, "Invalid mode."
+    if opts["mode"] == "live":
+        opts["initrd"] = core.find_initrd(opts["rootfs"], opts["kernel"])
     err = core.validate(opts)
     if err:
         return opts, dry, False, err
@@ -261,7 +264,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({"error": "A job is already running."}, 409)
                 JOB.reset()
                 JOB.running, JOB.dry, JOB.t0 = True, dry, time.time()
-                JOB.stages = core.STAGES_RAM if opts["mode"] == "ram" else core.STAGES_DISK
+                JOB.stages = {"ram": core.STAGES_RAM, "live": core.STAGES_LIVE}.get(opts["mode"], core.STAGES_DISK)
             threading.Thread(target=run_job, args=(opts, dry, verify), daemon=True).start()
             return self.send_json({"ok": True})
         if path == "/api/cancel":
@@ -346,6 +349,7 @@ dialog::backdrop{background:rgba(0,0,0,.55)}.parts{white-space:pre;font:12.5px u
 
 <section><h2>3. Flash mode</h2>
  <label><input type="radio" name="mode" value="ram"> <b>RAM boot</b>: vmlinuz + cpio.gz are placed on the ESP and loaded by GRUB as initramfs (changes vanish on reboot; remaining space becomes a data partition)</label>
+ <label><input type="radio" name="mode" value="live"> <b>Live squashfs</b>: filesystem.squashfs goes to an ext4 LIVE partition; vmlinuz + initrd go to the ESP (the initrd must sit next to the squashfs or kernel)</label>
  <label><input type="radio" name="mode" value="disk"> <b>Disk install</b>: rootfs is extracted to ext4 and booted like a normal OS (data persists; .tar.gz recommended)</label>
  <div class="note" id="modenote"></div>
  <div class="row"><label style="flex:0;white-space:nowrap">Boot entry name</label><input type="text" id="bootname" value="ubuntu" style="max-width:200px;flex:0">
@@ -395,9 +399,10 @@ function fill(sel_,items,withNone){sel_.innerHTML="";
  items.forEach(i=>{const o=document.createElement("option");o.value=i.path;o.textContent=i.label+(i.arch?"  ["+i.arch+"]":"");sel_.appendChild(o)})}
 
 function guess(){const r=$("rootfs").value,k=$("kernel").value;
- const m=/\.(tar\.gz|tgz)$/.test(r)?"disk":(r&&k?"ram":"disk");document.querySelector(`input[name=mode][value=${m}]`).checked=true;modeNote()}
+ const m=/\.(squashfs|sqsh|sfs)$/.test(r)?"live":/\.(tar\.gz|tgz)$/.test(r)?"disk":(r&&k?"ram":"disk");document.querySelector(`input[name=mode][value=${m}]`).checked=true;modeNote()}
 function modeNote(){const m=document.querySelector("input[name=mode]:checked").value;
  $("modenote").textContent=m==="ram"?"RAM mode: ESP defaults to 8 GiB, the rootfs (cpio.gz) must be under 4 GiB (FAT32 limit), and a vmlinuz is required."
+ :m==="live"?"Live squashfs: ESP (1 GiB) holds GRUB + vmlinuz + initrd; the rest is an ext4 LIVE partition holding filesystem.squashfs. The initrd flavour (casper / live-boot / dracut) is detected automatically."
  :"Disk install: if the rootfs already has /boot/vmlinuz-*, its own kernel is used; your chosen vmlinuz is copied only when the rootfs has no kernel. cpio does not preserve xattr/ACL, so .tar.gz is recommended."}
 function pickKernel(){const r=$("rootfs").value;if(!r)return;const dir=r.substring(0,r.lastIndexOf("/"));
  const same=S.kernels.find(k=>k.path.substring(0,k.path.lastIndexOf("/"))===dir)||S.kernels[0];$("kernel").value=same?same.path:""}
@@ -430,7 +435,7 @@ async function poll(){clearTimeout(timer);let j;try{j=await api("/api/log?from="
  else if(j.rc!==null)alert("Flashing did not complete (exit "+j.rc+").\n"+(j.error||"See the last ERROR line in the log."))}
 
 $("go").onclick=()=>{const o=opts();if(!sel){alert("Please select a target disk first.");return}
- $("dtext").innerHTML=`<p><b>${esc(sel.path)}</b> &nbsp; ${esc(sel.size_h)} &nbsp; ${esc(sel.model)}</p><p>rootfs: ${esc(base(o.rootfs))}<br>kernel: ${o.kernel?esc(base(o.kernel)):"(built into rootfs)"}<br>Mode: ${o.mode==="ram"?"RAM boot":"Disk install"}</p>`;
+ $("dtext").innerHTML=`<p><b>${esc(sel.path)}</b> &nbsp; ${esc(sel.size_h)} &nbsp; ${esc(sel.model)}</p><p>rootfs: ${esc(base(o.rootfs))}<br>kernel: ${o.kernel?esc(base(o.kernel)):"(built into rootfs)"}<br>Mode: ${o.mode==="ram"?"RAM boot":o.mode==="live"?"Live squashfs":"Disk install"}</p>`;
  $("dparts").textContent=sel.parts;$("dname").textContent=sel.name;$("dconfirm").value="";$("dok").disabled=true;$("dlg").showModal()};
 $("dconfirm").oninput=()=>{$("dok").disabled=$("dconfirm").value.trim()!==sel.name};
 $("dcancel").onclick=()=>$("dlg").close();

@@ -20,6 +20,12 @@ Output: a UEFI-bootable NVMe that uses the full disk capacity
       are run in a chroot so the disk ends up like a stock Ubuntu install.
       Files written on the running system persist across reboots.
 
+  MODE "live" - LIVE boot from a squashfs (filesystem.squashfs + initrd + vmlinuz)
+      GPT: p1 ESP FAT32 (default 1GiB) holding GRUB + vmlinuz + initrd,
+           p2 ext4 label LIVE holding <dir>/filesystem.squashfs (no 4GiB limit).
+      The initrd (casper / live-boot / dracut, auto-detected) finds the
+      squashfs on the LIVE partition and builds the root filesystem from it.
+
   MODE "ram" - RAM boot from the NVMe (usb_rootfs.sh layout)
       GPT: p1 ESP FAT32 (ESP_SIZE, default 8GiB) holding vmlinuz + cpio.gz
            p2 data ext4 (rest of the disk)
@@ -48,6 +54,7 @@ Usage:
 import argparse
 import glob
 import gzip
+import lzma
 import os
 import platform
 import shlex
@@ -55,6 +62,7 @@ import shutil
 import subprocess
 import sys
 import time
+import zlib
 
 # =============================================================================
 # CONFIG - fixed parameters for the unattended flow. Edit here.
@@ -75,7 +83,10 @@ CONFIG = {
     "ARCH": "auto",
 
     # "disk" = persistent normal OS disk (default), "ram" = RAM boot from ESP
-    "MODE": "disk",
+    "MODE": "disk",                # disk | ram | live (live = filesystem.squashfs + initrd + vmlinuz)
+
+    # live mode: initrd flavour -> kernel arguments. auto | casper | live | dracut
+    "LIVE_STYLE": "auto",
 
     # ESP size; None -> 1GiB for disk mode, 8GiB for ram mode
     "ESP_SIZE": None,
@@ -87,9 +98,10 @@ CONFIG = {
     # Explicit input files (None = auto-detect in SEARCH_DIR).
     #   disk mode: *.tar.gz preferred, *.cpio.gz accepted
     #   ram  mode: *.cpio.gz required
+    #   live mode: *.squashfs required (+ KERNEL and INITRD)
     "ROOTFS": None,          # e.g. "/root/ubuntu_rootfs.cpio.gz"
     "KERNEL": None,          # e.g. "/root/vmlinuz"  (required in ram mode)
-    "INITRD": None,          # e.g. "/root/initrd.img" (disk-mode fallback only)
+    "INITRD": None,          # e.g. "/root/initrd.img" (live mode: required; disk mode: fallback only)
 
     # Kernel serial console: "auto" (ttyS0 on x86_64 / ttyAMA0 on arm64),
     # "none", or "PORT,BAUD" such as "ttyS1,115200"
@@ -103,6 +115,15 @@ CONFIG = {
 
     # Seconds to wait for partition device nodes after partitioning
     "PART_TIMEOUT": 15,
+}
+
+SQUASH_SUFFIXES = (".squashfs", ".sqsh", ".sfs")
+
+# style -> (kernel args, directory on the LIVE partition that holds filesystem.squashfs)
+LIVE_STYLES = {
+    "casper": ("boot=casper ignore_uuid live-media-path=/casper", "/casper"),
+    "live":   ("boot=live live-media=/dev/disk/by-label/LIVE live-media-path=/live", "/live"),
+    "dracut": ("root=live:LABEL=LIVE rd.live.image rd.live.dir=/LiveOS rd.live.squashimg=filesystem.squashfs", "/LiveOS"),
 }
 
 ESP_MNT = "/mnt/nvme-esp"
@@ -193,6 +214,40 @@ def pick_one(label, patterns):
     return matches[0]
 
 
+def detect_live_style(initrd):
+    """Guess casper / live-boot / dracut by searching the (decompressed) initrd for their scripts."""
+    markers = [(b"casper", "casper"), (b"dmsquash", "dracut"), (b"live-boot", "live"), (b"scripts/live", "live")]
+    try:
+        with open(initrd, "rb") as f:
+            data = f.read()
+    except OSError:
+        return "casper"
+    chunks = [data[:64 * 1024 * 1024]]                     # uncompressed early cpio / plain initrd
+    magics = [(b"\x1f\x8b\x08", "gz"), (b"\xfd7zXZ\x00", "xz"), (b"\x28\xb5\x2f\xfd", "zst")]
+    tried = 0
+    for magic, kind in magics:
+        pos = data.find(magic)
+        while pos != -1 and tried < 8:
+            tried += 1
+            try:
+                if kind == "gz":
+                    chunks.append(zlib.decompressobj(31).decompress(data[pos:], 128 * 1024 * 1024))
+                elif kind == "xz":
+                    chunks.append(lzma.LZMADecompressor().decompress(data[pos:], 128 * 1024 * 1024))
+                elif which("zstd"):
+                    r = subprocess.run(["zstd", "-dcq"], input=data[pos:], stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL)
+                    chunks.append(r.stdout[:128 * 1024 * 1024])
+            except Exception:
+                pass
+            pos = data.find(magic, pos + 1)
+    for chunk in chunks:
+        for needle, style in markers:
+            if needle in chunk:
+                return style
+    return "casper"
+
+
 def lsblk_rows(dev, cols, inverse=False):
     """List of [col1, col2, ...] rows from lsblk -lnp (or -snp with inverse)."""
     flag = "-snpo" if inverse else "-lnpo"
@@ -281,18 +336,21 @@ class Flasher:
         self.rootfs_type = None
         self.kernel = cfg["KERNEL"]
         self.initrd = cfg["INITRD"]
+        self.live_style = cfg.get("LIVE_STYLE") or "auto"
         self.p1 = part_dev(self.dev, 1)
         self.p2 = part_dev(self.dev, 2)
         self.gz = ["pigz", "-dc"] if which("pigz") else ["gzip", "-dc"]
 
     # ---- validation -------------------------------------------------------
     def validate(self):
-        if self.mode not in ("disk", "ram"):
-            die("MODE must be 'disk' or 'ram'")
+        if self.mode not in ("disk", "ram", "live"):
+            die("MODE must be 'disk', 'ram' or 'live'")
+        if self.live_style not in ("auto", "casper", "live", "dracut"):
+            die("LIVE_STYLE must be auto, casper, live or dracut")
         if not self.boot_name or any(not (c.isalnum() or c in "-_") for c in self.boot_name):
             die("BOOT_NAME may only contain letters, digits, '-', '_': %r" % self.boot_name)
 
-        esp = self.cfg["ESP_SIZE"] or ("1GiB" if self.mode == "disk" else "8GiB")
+        esp = self.cfg["ESP_SIZE"] or {"disk": "1GiB", "live": "1GiB"}.get(self.mode, "8GiB")
         self.esp_size = esp
         self.esp_mib = size_to_mib(esp)
         self.esp_start_mib = 1
@@ -423,7 +481,9 @@ class Flasher:
             return None
 
         if not self.rootfs:
-            if self.mode == "disk":
+            if self.mode == "live":
+                self.rootfs = find("rootfs squashfs", ["*.squashfs", "*.sqsh", "*.sfs"])
+            elif self.mode == "disk":
                 self.rootfs = (find("rootfs tar.gz", ["*.tar.gz", "*.tgz"])
                                or find("rootfs cpio.gz", ["*.cpio.gz", "*.gz.cpio"]))
             else:
@@ -435,7 +495,12 @@ class Flasher:
         self.rootfs_name = self.rootfs                 # user-visible name decides the type
         self.rootfs = os.path.realpath(self.rootfs)
         n = self.rootfs_name
-        if n.endswith((".cpio.gz", ".gz.cpio")):
+        if self.mode == "live":
+            self.rootfs_type = "squash"
+            self.check_squashfs()
+        elif n.endswith(SQUASH_SUFFIXES):
+            die("%s is a squashfs image: use MODE live (needs --kernel and --initrd too)" % n)
+        elif n.endswith((".cpio.gz", ".gz.cpio")):
             self.rootfs_type = "cpio"
         elif n.endswith((".tar.gz", ".tgz")):
             self.rootfs_type = "tar"
@@ -443,14 +508,17 @@ class Flasher:
             die("rootfs must be .cpio.gz or .tar.gz: %s" % n)
         if self.mode == "ram" and self.rootfs_type != "cpio":
             die("ram mode needs a .cpio.gz rootfs")
-        self.check_archive_content()
+        if self.mode != "live":
+            self.check_archive_content()
 
         if not self.kernel:
-            self.kernel = find("kernel", ["vmlinuz*"])
+            self.kernel = find("kernel", ["vmlinuz*", "*vmlinuz*"] if self.mode == "live" else ["vmlinuz*"])
         if not self.initrd:
-            self.initrd = find("initrd", ["initrd.img*"])
-        if self.mode == "ram" and not self.kernel:
-            die("ram mode needs a kernel (CONFIG['KERNEL'] / --kernel)")
+            self.initrd = find("initrd", ["*initrd*", "*initramfs*"] if self.mode == "live" else ["initrd.img*"])
+        if self.mode in ("ram", "live") and not self.kernel:
+            die("%s mode needs a kernel (CONFIG['KERNEL'] / --kernel)" % self.mode)
+        if self.mode == "live" and not self.initrd:
+            die("live mode needs an initrd (CONFIG['INITRD'] / --initrd)")
         if self.kernel and not os.path.isfile(self.kernel):
             die("kernel not found: %s" % self.kernel)
         if self.initrd and not os.path.isfile(self.initrd):
@@ -476,6 +544,14 @@ class Flasher:
         if self.initrd:
             self.refuse_if_on_target(os.path.dirname(os.path.realpath(self.initrd)), "the initrd file")
 
+        if self.mode == "live":
+            need_mib = (os.stat(self.kernel).st_size + os.stat(self.initrd).st_size) // (1024 * 1024) + 64
+            if need_mib >= self.esp_mib:
+                die("ESP %s too small for kernel+initrd (~%d MiB); raise ESP_SIZE" % (self.esp_size, need_mib))
+            if self.live_style == "auto":
+                self.live_style = detect_live_style(self.initrd)
+                info("initrd flavour detected: %s" % self.live_style)
+
         # ram mode: must fit on the FAT32 ESP - check BEFORE the disk is wiped
         if self.mode == "ram":
             rootfs_bytes = os.stat(self.rootfs).st_size
@@ -484,6 +560,15 @@ class Flasher:
                 die("ESP %s too small for rootfs+kernel (~%d MiB); raise ESP_SIZE" % (self.esp_size, need_mib))
             if rootfs_bytes >= 4 * 1024 ** 3:
                 die("cpio.gz is >= 4 GiB, too big for FAT32. Rebuild smaller (FIRMWARE_MODE=gpunic, SLIM_TOOLS=1) or use MODE disk")
+
+    def check_squashfs(self):
+        try:
+            with open(self.rootfs, "rb") as f:
+                magic = f.read(4)
+        except OSError as e:
+            die("cannot read %s (%s)" % (self.rootfs_name, e))
+        if magic != b"hsqs":
+            die("%s is not a squashfs image (bad magic)" % self.rootfs_name)
 
     def check_archive_content(self):
         """Suffix must match the gzip payload: newc cpio '070701', tar 'ustar'@257."""
@@ -511,8 +596,10 @@ class Flasher:
         print(" Boot name      : %s" % self.boot_name)
         print(" Target device  : %s  (%s)" % (self.dev, size))
         print(" Partition 1    : %s  ESP  FAT32  %s" % (self.p1, self.esp_size))
-        print(" Partition 2    : %s  %s ext4   rest of disk (100%%)" % (self.p2, "root" if self.mode == "disk" else "data"))
+        print(" Partition 2    : %s  %s ext4   rest of disk (100%%)" % (self.p2, {"disk": "root", "live": "LIVE"}.get(self.mode, "data")))
         print(" Rootfs archive : %s (%s)" % (self.rootfs, self.rootfs_type))
+        if self.mode == "live":
+            print(" Live style     : %s (%s)" % (self.live_style, LIVE_STYLES[self.live_style][0]))
         if self.mode == "disk" and self.rootfs_type == "cpio":
             print(" NOTE           : cpio carries no xattrs/ACLs/file capabilities (setcap);")
             print("                  for a disk install rootfs.tar.gz is the better input.")
@@ -605,6 +692,9 @@ class Flasher:
             time.sleep(0.5)
         die("partition did not appear: %s" % p)
 
+    def p2_label(self):
+        return {"disk": "root", "live": "LIVE"}.get(self.mode, "data")
+
     def partition_and_format(self):
         log("Releasing anything that holds %s" % self.dev)
         self.release_device()
@@ -624,7 +714,7 @@ class Flasher:
             "mkpart", "ESP", "fat32", "%dMiB" % self.esp_start_mib, "%dMiB" % self.esp_end_mib,
             "set", "1", "esp", "on"], dry=self.dry)
         sh(["parted", "-s", "-a", "optimal", self.dev,
-            "mkpart", "root" if self.mode == "disk" else "data", "ext4", "%dMiB" % self.esp_end_mib, "100%"], dry=self.dry)
+            "mkpart", self.p2_label(), "ext4", "%dMiB" % self.esp_end_mib, "100%"], dry=self.dry)
         if not self.dry:
             if which("partprobe"):
                 sh(["partprobe", self.dev], check=False, quiet=True)
@@ -639,7 +729,7 @@ class Flasher:
         sh(["wipefs", "-a", self.p1], check=False, quiet=True, dry=self.dry)
         sh(["wipefs", "-a", self.p2], check=False, quiet=True, dry=self.dry)
         sh(["mkfs.vfat", "-F32", "-n", "EFI", self.p1], quiet=True, dry=self.dry)
-        sh(["mkfs.ext4", "-F", "-q", "-L", "rootfs" if self.mode == "disk" else "data", self.p2], dry=self.dry)
+        sh(["mkfs.ext4", "-F", "-q", "-L", {"disk": "rootfs", "live": "LIVE"}.get(self.mode, "data"), self.p2], dry=self.dry)
 
     # ---- extraction pipeline -----------------------------------------------
     def extract(self):
@@ -862,6 +952,62 @@ class Flasher:
         else:
             info("[dry-run] menuentry: linux /boot/%s/vmlinuz %s" % (self.boot_name, cmdline))
 
+    # ---- live mode (squashfs + initrd + vmlinuz) -------------------------
+    def install_live(self):
+        log("Mounting ESP")
+        sh(["mkdir", "-p", ESP_MNT, ROOT_MNT], dry=self.dry)
+        sh(["mount", self.p1, ESP_MNT], dry=self.dry)
+        sh(["mount", self.p2, ROOT_MNT], dry=self.dry)
+
+        log("Installing GRUB (%s) to %s" % (self.grub_target, self.p1))
+        base = ["grub-install", "--target=" + self.grub_target, "--efi-directory=" + ESP_MNT,
+                "--boot-directory=" + ESP_MNT + "/boot", "--recheck"]
+        sh(base + ["--removable", "--no-nvram"], quiet=True, dry=self.dry)
+        if not self.dry:
+            sh(base + ["--bootloader-id=" + self.boot_name], check=False, quiet=True)
+
+        log("Copying kernel and initrd to the ESP")
+        bdir = os.path.join(ESP_MNT, "boot", self.boot_name)
+        sh(["mkdir", "-p", bdir], dry=self.dry)
+        sh(["cp", self.kernel, os.path.join(bdir, "vmlinuz")], dry=self.dry)
+        sh(["cp", self.initrd, os.path.join(bdir, "initrd.img")], dry=self.dry)
+
+        media_dir = LIVE_STYLES[self.live_style][1]
+        log("Copying filesystem.squashfs to the LIVE partition (slowest)")
+        dst_dir = os.path.join(ROOT_MNT, media_dir.strip("/"))
+        sh(["mkdir", "-p", dst_dir], dry=self.dry)
+        dst = os.path.join(dst_dir, "filesystem.squashfs")
+        sh(["cp", self.rootfs, dst], dry=self.dry)
+        if not self.dry:
+            os.sync()
+            if os.path.getsize(dst) != os.path.getsize(self.rootfs):
+                die("copied squashfs size differs from the source - the target disk may be failing")
+
+        log("Writing grub.cfg (live boot: %s)" % self.live_style)
+        cmdline = ("%s %s %s" % (LIVE_STYLES[self.live_style][0], self.console_args, self.extra_cmdline)).strip()
+        if not self.dry:
+            entries = os.path.join(ESP_MNT, "boot/grub/entries")
+            os.makedirs(entries, exist_ok=True)
+            with open(os.path.join(entries, self.boot_name + ".cfg"), "w") as f:
+                f.write('menuentry "%s (UEFI live squashfs from NVMe, %s)" {\n'
+                        "    linux /boot/%s/vmlinuz %s\n"
+                        "    initrd /boot/%s/initrd.img\n}\n"
+                        % (self.boot_name, self.arch, self.boot_name, cmdline, self.boot_name))
+            cfg = ["set timeout=5", "set default=0"]
+            if self.serial:
+                cfg += ["serial --unit=0 --speed=%s" % self.serial_baud,
+                        "terminal_input console serial", "terminal_output console serial"]
+            cfg.append("")
+            for e in sorted(glob.glob(os.path.join(entries, "*.cfg"))):
+                with open(e) as f:
+                    cfg.append(f.read())
+            with open(os.path.join(ESP_MNT, "boot/grub/grub.cfg"), "w") as f:
+                f.write("\n".join(cfg))
+            os.sync()
+            print(out(["df", "-h", ESP_MNT, ROOT_MNT]), flush=True)
+        else:
+            info("[dry-run] menuentry: linux /boot/%s/vmlinuz %s" % (self.boot_name, cmdline))
+
     # ---- cleanup ----------------------------------------------------------
     def cleanup(self):
         for m in (ROOT_MNT + "/dev/pts", ROOT_MNT + "/dev", ROOT_MNT + "/proc", ROOT_MNT + "/sys",
@@ -880,6 +1026,8 @@ class Flasher:
             self.partition_and_format()
             if self.mode == "disk":
                 self.install_disk()
+            elif self.mode == "live":
+                self.install_live()
             else:
                 self.install_ram()
         finally:
@@ -899,6 +1047,8 @@ class Flasher:
         if self.mode == "disk":
             print("  2. Login on tty1/serial (root autologin if the clone enabled it)")
             print("  3. Verify:  /usr/local/sbin/vr-verify-server.sh root")
+        elif self.mode == "live":
+            print("  2. The OS boots from the squashfs on %s (label 'LIVE')" % self.p2)
         else:
             print("  2. The OS runs from RAM; changes are lost on reboot")
             print("  3. Persistent storage: mount %s (label 'data') from inside the OS" % self.p2)
@@ -917,12 +1067,15 @@ def parse_args(argv):
     p.add_argument("--boot-name", default=CONFIG["BOOT_NAME"], help="GRUB label / EFI bootloader id")
     p.add_argument("--arch", choices=["auto", "x86_64", "arm64"], default=CONFIG["ARCH"],
                    help="auto = detect from the kernel image / rootfs")
-    p.add_argument("--mode", choices=["disk", "ram"], default=CONFIG["MODE"])
+    p.add_argument("--mode", choices=["disk", "ram", "live"], default=CONFIG["MODE"],
+                   help="disk = normal install, ram = RAM boot, live = filesystem.squashfs + initrd + vmlinuz")
+    p.add_argument("--live-style", choices=["auto", "casper", "live", "dracut"], default=CONFIG["LIVE_STYLE"],
+                   help="live mode: initrd flavour (auto = detect from the initrd)")
     p.add_argument("--esp-size", default=CONFIG["ESP_SIZE"], help="e.g. 1GiB, 8GiB, 512MiB")
     p.add_argument("--search-dir", default=CONFIG["SEARCH_DIR"], help="where to look for input files")
-    p.add_argument("--rootfs", default=CONFIG["ROOTFS"], help=".cpio.gz or .tar.gz")
+    p.add_argument("--rootfs", default=CONFIG["ROOTFS"], help=".cpio.gz / .tar.gz (disk, ram) or .squashfs (live)")
     p.add_argument("--kernel", default=CONFIG["KERNEL"], help="vmlinuz (required in ram mode)")
-    p.add_argument("--initrd", default=CONFIG["INITRD"], help="initrd.img (disk-mode fallback only)")
+    p.add_argument("--initrd", default=CONFIG["INITRD"], help="initrd (required in live mode; disk-mode fallback only)")
     p.add_argument("--serial", default=CONFIG["SERIAL"], help="auto | none | PORT,BAUD")
     p.add_argument("--cmdline", default=CONFIG["EXTRA_CMDLINE"], help="extra kernel arguments")
     p.add_argument("--dry-run", action="store_true", default=CONFIG["DRY_RUN"], help="print steps, touch nothing")
@@ -936,7 +1089,7 @@ def main(argv=None):
     cfg.update({
         "DEVICE": a.device, "BOOT_NAME": a.boot_name, "ARCH": a.arch, "MODE": a.mode,
         "ESP_SIZE": a.esp_size, "SEARCH_DIR": a.search_dir, "ROOTFS": a.rootfs,
-        "KERNEL": a.kernel, "INITRD": a.initrd, "SERIAL": a.serial,
+        "KERNEL": a.kernel, "INITRD": a.initrd, "LIVE_STYLE": a.live_style, "SERIAL": a.serial,
         "EXTRA_CMDLINE": a.cmdline, "DRY_RUN": a.dry_run,
     })
     # unattended: nothing may ever read the terminal

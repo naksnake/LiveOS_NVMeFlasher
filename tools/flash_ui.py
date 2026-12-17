@@ -3,7 +3,7 @@
 flash_ui.py - full-screen text UI for the NVMe flasher (curses, ASCII only, 80x24 minimum).
 
   1 Disks    SPACE selects one or more NVMe disks (live medium cannot be selected)
-  2 Rootfs   pick *.cpio.gz / *.tar.gz
+  2 Rootfs   pick *.cpio.gz / *.tar.gz / *.squashfs (+ vmlinuz and initrd)
   3 Kernel   pick vmlinuz
   4 Options  mode, boot entry name, serial console, extra kernel arguments (default editable)
   5 Review   type the confirmation, then flash - one disk after another
@@ -81,6 +81,8 @@ def console_args(serial, arch):
 
 def preview_cmdline(mode, serial, extra, arch):
     cons = console_args(serial, arch)
+    if mode == "live":
+        return ("boot=casper|live|dracut (auto-detected from the initrd) %s %s" % (cons, extra)).strip()
     if mode == "ram":
         return ("rw init_on_alloc=0 rdinit=/init %s %s" % (cons, extra)).strip()
     return ("root=PARTUUID=<auto> ro %s %s" % (cons, extra)).strip()
@@ -412,7 +414,8 @@ class UI:
         self.scan_payload()
         rows = []
         for p, label in st.rootfs:
-            hint = "RAM boot (cpio.gz)" if p.endswith((".cpio.gz", ".gz.cpio")) else "disk install (tar.gz)"
+            hint = ("live boot (squashfs)" if p.endswith(core.SQUASH_SUFFIXES) else
+                    "RAM boot (cpio.gz)" if p.endswith((".cpio.gz", ".gz.cpio")) else "disk install (tar.gz)")
             rows.append((label, hint))
         cur = next((i for i, (p, _) in enumerate(st.rootfs) if p == st.rootfs_path), 0)
         marked = {cur} if st.rootfs and st.rootfs_path else set()
@@ -469,6 +472,12 @@ class UI:
                 if act == "enter":
                     return "next"
 
+    def next_mode(self):
+        st = self.st
+        if st.rootfs_path.endswith(core.SQUASH_SUFFIXES):
+            return "live"                              # a squashfs can only be booted live
+        return "disk" if st.mode == "ram" else "ram"
+
     def karch(self):
         return (plain.kernel_arch(self.st.kernel_path) if self.st.kernel_path else "") or plain.HOST_ARCH
 
@@ -494,7 +503,8 @@ class UI:
             y = 4
             lab = {"mode": "Mode", "name": "Boot entry name", "serial": "Serial console", "extra": "Extra kernel args", "esp": "ESP size"}
             vals = {
-                "mode": ("(*) RAM boot    ( ) Disk install" if st.mode == "ram" else "( ) RAM boot    (*) Disk install"),
+                "mode": " ".join("(%s) %s" % ("*" if st.mode == m else " ", n)
+                                 for m, n in (("ram", "RAM boot"), ("disk", "Disk install"), ("live", "Live squashfs"))),
                 "name": st.boot_name,
                 "serial": st.serial,
                 "extra": st.extra,
@@ -507,7 +517,7 @@ class UI:
                 at = self.A_SEL if cur == i else 0
                 self.put(y + i * 2, 1, ("> " if cur == i else "  ") + "%-18s" % lab[f], curses.A_BOLD)
                 self.put(y + i * 2, 22, (vals[f] or "").ljust(w - 24)[:w - 24], at if cur == i else self.A_DIM if not vals[f] else 0)
-            hints = {"mode": "SPACE switches RAM boot / Disk install (cpio.gz = RAM, tar.gz = Disk).",
+            hints = {"mode": "SPACE switches mode (cpio.gz = RAM / Disk, tar.gz = Disk, squashfs = Live).",
                      "name": "Name of the boot entry (letters, digits, - and _).",
                      "serial": "auto | none | ttyS0,115200 | ttyAMA0,115200   (serial / SOL console)",
                      "extra": "Added to the kernel command line (default: cmdline.txt in the payload).",
@@ -529,14 +539,16 @@ class UI:
             elif k == 27:
                 return "back"
             elif k == ord(" ") and f == "mode":
-                st.mode = "disk" if st.mode == "ram" else "ram"
+                st.mode = self.next_mode()
                 st.cmdline_touched = True
             elif k in (10, 13, curses.KEY_ENTER):
                 if f == "next":
                     err = core.validate({"device": "x", "mode": st.mode, "boot_name": st.boot_name, "rootfs": st.rootfs_path,
                                          "kernel": st.kernel_path, "esp_size": st.esp})
                     err = "" if err.startswith("Please select") else err
-                    if st.mode == "ram" and not st.rootfs_path.endswith((".cpio.gz", ".gz.cpio")):
+                    if st.mode == "live" and not core.find_initrd(st.rootfs_path, st.kernel_path):
+                        err = "Live boot needs an initrd next to the squashfs / kernel."
+                    elif st.mode == "ram" and not st.rootfs_path.endswith((".cpio.gz", ".gz.cpio")):
                         err = "RAM boot needs a .cpio.gz rootfs - switch Mode or choose another rootfs."
                     elif st.mode == "ram" and not st.kernel_path:
                         err = "RAM boot needs a vmlinuz - go back and choose a kernel."
@@ -545,7 +557,7 @@ class UI:
                     else:
                         return "next"
                 elif f == "mode":
-                    st.mode = "disk" if st.mode == "ram" else "ram"
+                    st.mode = self.next_mode()
                     st.cmdline_touched = True
                 else:
                     cur_val = {"name": st.boot_name, "serial": st.serial, "extra": st.extra, "esp": st.esp}[f]
@@ -591,7 +603,7 @@ class UI:
             y = max(y + 1, h - 13)
             self.put(y, 2, "rootfs : %s" % os.path.basename(st.rootfs_path))
             self.put(y + 1, 2, "kernel : %s" % (os.path.basename(st.kernel_path) if st.kernel_path else "(inside the rootfs)"))
-            self.put(y + 2, 2, "mode   : %s     boot entry: %s" % ("RAM boot" if st.mode == "ram" else "Disk install", st.boot_name))
+            self.put(y + 2, 2, "mode   : %s     boot entry: %s" % ({"ram": "RAM boot", "live": "Live squashfs"}.get(st.mode, "Disk install"), st.boot_name))
             prev = preview_cmdline(st.mode, st.serial, st.extra, self.karch())
             self.put(y + 3, 2, "cmdline: %s" % prev[: w - 12], self.A_OK)
             if len(disks) > 1:
@@ -614,8 +626,9 @@ class UI:
         disks = self.chosen_disks()
         st.results = []
         opts_base = {"mode": st.mode, "boot_name": st.boot_name, "rootfs": st.rootfs_path, "kernel": st.kernel_path,
-                     "arch": "auto", "esp_size": st.esp, "serial": st.serial, "cmdline": st.extra}
-        stages = core.STAGES_RAM if st.mode == "ram" else core.STAGES_DISK
+                     "arch": "auto", "esp_size": st.esp, "serial": st.serial, "cmdline": st.extra,
+                     "initrd": core.find_initrd(st.rootfs_path, st.kernel_path) if st.mode == "live" else ""}
+        stages = {"ram": core.STAGES_RAM, "live": core.STAGES_LIVE}.get(st.mode, core.STAGES_DISK)
         total = len(disks)
         aborted = False
 
@@ -650,7 +663,7 @@ class UI:
 
             def worker(opts=opts, lines=lines, state=state):
                 try:
-                    if i == 0 and not dry:
+                    if i == 0 and not dry and opts["mode"] != "live":
                         lines.append("==> checking gzip integrity of %s" % os.path.basename(opts["rootfs"]))
                         tool = "pigz" if shutil.which("pigz") else "gzip"
                         if subprocess.call([tool, "-t", opts["rootfs"]]) != 0:
