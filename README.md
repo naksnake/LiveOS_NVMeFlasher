@@ -182,6 +182,8 @@ Unattended flashing starts only when you add kernel arguments on the GRUB line, 
 nvmeflash.auto=1 nvmeflash.device=/dev/nvme0n1       # or auto: only when exactly one non-boot NVMe exists
 nvmeflash.rootfs=ubuntu_rootfs.cpio.gz nvmeflash.kernel=vmlinuz nvmeflash.mode=ram
 nvmeflash.delay=10 nvmeflash.after=menu|reboot|poweroff
+# squashfs payload (filesystem.squashfs + *initrd* + *vmlinuz* in the same folder of /payload): mode is picked automatically
+nvmeflash.auto=1 nvmeflash.device=auto nvmeflash.after=reboot
 ```
 
 During the countdown `Ctrl+C` cancels. If any condition is not met (device missing, rootfs not found or ambiguous, kernel of the wrong architecture, more than one candidate disk with `auto`), the tool falls back to the menu and does not guess.
