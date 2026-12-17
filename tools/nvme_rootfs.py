@@ -485,7 +485,8 @@ class Flasher:
                 self.rootfs = find("rootfs squashfs", ["*.squashfs", "*.sqsh", "*.sfs"])
             elif self.mode == "disk":
                 self.rootfs = (find("rootfs tar.gz", ["*.tar.gz", "*.tgz"])
-                               or find("rootfs cpio.gz", ["*.cpio.gz", "*.gz.cpio"]))
+                               or find("rootfs cpio.gz", ["*.cpio.gz", "*.gz.cpio"])
+                               or find("rootfs squashfs", ["*.squashfs", "*.sqsh", "*.sfs"]))
             else:
                 self.rootfs = find("rootfs cpio.gz", ["*.cpio.gz", "*.gz.cpio"])
         if not self.rootfs:
@@ -495,26 +496,31 @@ class Flasher:
         self.rootfs_name = self.rootfs                 # user-visible name decides the type
         self.rootfs = os.path.realpath(self.rootfs)
         n = self.rootfs_name
-        if self.mode == "live":
+        if n.endswith(SQUASH_SUFFIXES):
             self.rootfs_type = "squash"
             self.check_squashfs()
-        elif n.endswith(SQUASH_SUFFIXES):
-            die("%s is a squashfs image: use MODE live (needs --kernel and --initrd too)" % n)
+        elif self.mode == "live":
+            die("live mode needs a .squashfs image: %s" % n)
         elif n.endswith((".cpio.gz", ".gz.cpio")):
             self.rootfs_type = "cpio"
         elif n.endswith((".tar.gz", ".tgz")):
             self.rootfs_type = "tar"
         else:
-            die("rootfs must be .cpio.gz or .tar.gz: %s" % n)
+            die("rootfs must be .cpio.gz, .tar.gz or .squashfs: %s" % n)
         if self.mode == "ram" and self.rootfs_type != "cpio":
             die("ram mode needs a .cpio.gz rootfs")
-        if self.mode != "live":
+        if self.rootfs_type != "squash":
             self.check_archive_content()
+        elif self.mode == "disk" and not which("unsquashfs"):
+            if self.dry:
+                print("WARNING: missing tool: unsquashfs", flush=True)
+            else:
+                die("missing tool: unsquashfs (apt install squashfs-tools)")
 
         if not self.kernel:
-            self.kernel = find("kernel", ["vmlinuz*", "*vmlinuz*"] if self.mode == "live" else ["vmlinuz*"])
+            self.kernel = find("kernel", ["vmlinuz*", "*vmlinuz*"] if self.rootfs_type == "squash" else ["vmlinuz*"])
         if not self.initrd:
-            self.initrd = find("initrd", ["*initrd*", "*initramfs*"] if self.mode == "live" else ["initrd.img*"])
+            self.initrd = find("initrd", ["*initrd*", "*initramfs*"] if self.rootfs_type == "squash" else ["initrd.img*"])
         if self.mode in ("ram", "live") and not self.kernel:
             die("%s mode needs a kernel (CONFIG['KERNEL'] / --kernel)" % self.mode)
         if self.mode == "live" and not self.initrd:
@@ -598,6 +604,9 @@ class Flasher:
         print(" Partition 1    : %s  ESP  FAT32  %s" % (self.p1, self.esp_size))
         print(" Partition 2    : %s  %s ext4   rest of disk (100%%)" % (self.p2, {"disk": "root", "live": "LIVE"}.get(self.mode, "data")))
         print(" Rootfs archive : %s (%s)" % (self.rootfs, self.rootfs_type))
+        if self.mode == "disk" and self.rootfs_type == "squash":
+            print(" NOTE           : squashfs is unpacked onto the NVMe like a tar.gz rootfs; the kernel and initrd")
+            print("                  given are used only when the image has no /boot/vmlinuz-*.")
         if self.mode == "live":
             print(" Live style     : %s (%s)" % (self.live_style, LIVE_STYLES[self.live_style][0]))
         if self.mode == "disk" and self.rootfs_type == "cpio":
@@ -733,6 +742,13 @@ class Flasher:
 
     # ---- extraction pipeline -----------------------------------------------
     def extract(self):
+        if self.rootfs_type == "squash":
+            # -f: write into the existing (empty) mount point, -n: no progress bar noise, xattrs are kept by default
+            rc = subprocess.call(["unsquashfs", "-f", "-n", "-d", ROOT_MNT, self.rootfs], stdin=subprocess.DEVNULL)
+            if rc != 0:
+                die("unsquashfs failed (exit %d) for %s" % (rc, self.rootfs_name))
+            os.sync()
+            return
         if self.rootfs_type == "tar":
             consumer = ["tar", "--numeric-owner", "--xattrs", "--xattrs-include=*", "--acls", "-xpf", "-", "-C", ROOT_MNT]
             cwd = None
@@ -790,7 +806,7 @@ class Flasher:
                              if os.path.isfile(os.path.join(ROOT_MNT, "boot/initrd.img-" + kver)) else "")
             else:
                 if not self.kernel:
-                    die("archive has no /boot/vmlinuz-* and no KERNEL was given")
+                    die("the rootfs has no /boot/vmlinuz-* and no KERNEL was given")
                 info("archive has no kernel; using %s" % self.kernel)
                 shutil.copy2(self.kernel, os.path.join(ROOT_MNT, "boot/vmlinuz"))
                 in_kernel = "/boot/vmlinuz"
@@ -1073,7 +1089,7 @@ def parse_args(argv):
                    help="live mode: initrd flavour (auto = detect from the initrd)")
     p.add_argument("--esp-size", default=CONFIG["ESP_SIZE"], help="e.g. 1GiB, 8GiB, 512MiB")
     p.add_argument("--search-dir", default=CONFIG["SEARCH_DIR"], help="where to look for input files")
-    p.add_argument("--rootfs", default=CONFIG["ROOTFS"], help=".cpio.gz / .tar.gz (disk, ram) or .squashfs (live)")
+    p.add_argument("--rootfs", default=CONFIG["ROOTFS"], help=".cpio.gz / .tar.gz / .squashfs (disk), .cpio.gz (ram), .squashfs (live)")
     p.add_argument("--kernel", default=CONFIG["KERNEL"], help="vmlinuz (required in ram mode)")
     p.add_argument("--initrd", default=CONFIG["INITRD"], help="initrd (required in live mode; disk-mode fallback only)")
     p.add_argument("--serial", default=CONFIG["SERIAL"], help="auto | none | PORT,BAUD")

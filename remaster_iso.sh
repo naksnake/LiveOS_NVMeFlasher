@@ -181,7 +181,7 @@ if [ -n "$extra_debs" ]; then
     # make sure what was unpacked really provides the tools the flasher needs
     for chk in "grub2-common:usr/sbin/grub-install" "parted:usr/sbin/parted" "dosfstools:usr/sbin/mkfs.fat" \
                "gdisk:usr/sbin/sgdisk" "cpio:usr/bin/cpio" "pigz:usr/bin/pigz" "psmisc:usr/bin/fuser" "zstd:usr/bin/zstd" \
-               "efibootmgr:usr/sbin/efibootmgr"; do
+               "efibootmgr:usr/sbin/efibootmgr" "squashfs-tools:usr/bin/unsquashfs"; do
         pk="${chk%%:*}"; f="${chk#*:}"
         if ls "$extra_debs"/"$pk"_*.deb >/dev/null 2>&1; then
             [ -e "$tree/$f" ] || [ -e "$tree/${f#usr/}" ] || die "$pk .deb was given but $f did not appear in the layer"

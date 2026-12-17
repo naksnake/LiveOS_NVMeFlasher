@@ -13,7 +13,7 @@
 #   --arch A           x86_64 | arm64   (default: detected from the ISO)
 #   --suite NAME       Ubuntu codename, e.g. resolute   (default: read from the ISO's .disk/info)
 #   --packages "..."   packages to make sure are present
-#                      (default: grub2-common grub-common grub-efi-<arch>-bin efibootmgr parted dosfstools e2fsprogs gdisk cpio pigz psmisc zstd)
+#                      (default: grub2-common grub-common grub-efi-<arch>-bin efibootmgr parted dosfstools e2fsprogs gdisk cpio pigz psmisc zstd squashfs-tools)
 #   --archive URL      default http://archive.ubuntu.com/ubuntu        (x86_64)
 #   --ports URL        default http://ports.ubuntu.com/ubuntu-ports    (arm64)
 #   --keyring FILE     default /usr/share/keyrings/ubuntu-archive-keyring.gpg
@@ -71,7 +71,7 @@ case "$arch" in
     arm64|aarch64) arch=arm64; deb=arm64; mirror="$ports" ;;
     *) die "--arch must be x86_64 or arm64" ;;
 esac
-[ -n "$packages" ] || packages="grub2-common grub-common grub-efi-$deb-bin efibootmgr parted dosfstools e2fsprogs gdisk cpio pigz psmisc zstd"
+[ -n "$packages" ] || packages="grub2-common grub-common grub-efi-$deb-bin efibootmgr parted dosfstools e2fsprogs gdisk cpio pigz psmisc zstd squashfs-tools"
 
 # ---- suite (codename) from .disk/info:  Ubuntu-Server 26.04 LTS "Resolute Raccoon" - Release amd64 (...)
 if [ -z "$suite" ]; then

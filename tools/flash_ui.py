@@ -413,7 +413,7 @@ class UI:
         self.scan_payload()
         rows = []
         for p, label in st.rootfs:
-            hint = ("live boot (squashfs)" if p.endswith(core.SQUASH_SUFFIXES) else
+            hint = ("disk install (squashfs)" if p.endswith(core.SQUASH_SUFFIXES) else
                     "RAM boot (cpio.gz)" if p.endswith((".cpio.gz", ".gz.cpio")) else "disk install (tar.gz)")
             rows.append((label, hint))
         cur = next((i for i, (p, _) in enumerate(st.rootfs) if p == st.rootfs_path), 0)
@@ -474,7 +474,7 @@ class UI:
     def next_mode(self):
         st = self.st
         if st.rootfs_path.endswith(core.SQUASH_SUFFIXES):
-            return "live"                              # a squashfs can only be booted live
+            return "live" if st.mode == "disk" else "disk"   # squashfs: unpack to disk, or boot live from it
         return "disk" if st.mode == "ram" else "ram"
 
     def karch(self):
@@ -516,7 +516,7 @@ class UI:
                 at = self.A_SEL if cur == i else 0
                 self.put(y + i * 2, 1, ("> " if cur == i else "  ") + "%-18s" % lab[f], curses.A_BOLD)
                 self.put(y + i * 2, 22, (vals[f] or "").ljust(w - 24)[:w - 24], at if cur == i else self.A_DIM if not vals[f] else 0)
-            hints = {"mode": "SPACE switches mode (cpio.gz = RAM / Disk, tar.gz = Disk, squashfs = Live).",
+            hints = {"mode": "SPACE switches mode (cpio.gz = RAM / Disk, tar.gz = Disk, squashfs = Disk / Live).",
                      "name": "Name of the boot entry (letters, digits, - and _).",
                      "serial": "auto | none | ttyS0,115200 | ttyAMA0,115200   (serial / SOL console)",
                      "extra": "Added to the kernel command line (default: cmdline.txt in the payload).",
@@ -626,7 +626,7 @@ class UI:
         st.results = []
         opts_base = {"mode": st.mode, "boot_name": st.boot_name, "rootfs": st.rootfs_path, "kernel": st.kernel_path,
                      "arch": "auto", "esp_size": st.esp, "serial": st.serial, "cmdline": st.extra,
-                     "initrd": core.find_initrd(st.rootfs_path, st.kernel_path) if st.mode == "live" else ""}
+                     "initrd": core.find_initrd(st.rootfs_path, st.kernel_path) if st.rootfs_path.endswith(core.SQUASH_SUFFIXES) else ""}
         stages = {"ram": core.STAGES_RAM, "live": core.STAGES_LIVE}.get(st.mode, core.STAGES_DISK)
         total = len(disks)
         aborted = False
@@ -662,7 +662,7 @@ class UI:
 
             def worker(opts=opts, lines=lines, state=state):
                 try:
-                    if i == 0 and not dry and opts["mode"] != "live":
+                    if i == 0 and not dry and not opts["rootfs"].endswith(core.SQUASH_SUFFIXES):
                         lines.append("==> checking gzip integrity of %s" % os.path.basename(opts["rootfs"]))
                         tool = "pigz" if shutil.which("pigz") else "gzip"
                         if subprocess.call([tool, "-t", opts["rootfs"]]) != 0:

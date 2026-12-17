@@ -85,7 +85,7 @@ BACKEND_MOD = core.load_backend(BACKEND)
 
 def run_job(opts, dry, verify):
     try:
-        if verify and not dry and opts["mode"] != "live":
+        if verify and not dry and not opts["rootfs"].endswith(core.SQUASH_SUFFIXES):
             JOB.add("==> Verifying rootfs gzip integrity\n")
             tool = "pigz" if shutil.which("pigz") else "gzip"
             rc = subprocess.run([tool, "-t", opts["rootfs"]], stdin=subprocess.DEVNULL).returncode
@@ -165,7 +165,7 @@ def check_start(body):
     }
     if opts["mode"] not in ("ram", "disk", "live"):
         return opts, dry, False, "Invalid mode."
-    if opts["mode"] == "live":
+    if opts["rootfs"].endswith(core.SQUASH_SUFFIXES):
         opts["initrd"] = core.find_initrd(opts["rootfs"], opts["kernel"])
     err = core.validate(opts)
     if err:
@@ -349,8 +349,8 @@ dialog::backdrop{background:rgba(0,0,0,.55)}.parts{white-space:pre;font:12.5px u
 
 <section><h2>3. Flash mode</h2>
  <label><input type="radio" name="mode" value="ram"> <b>RAM boot</b>: vmlinuz + cpio.gz are placed on the ESP and loaded by GRUB as initramfs (changes vanish on reboot; remaining space becomes a data partition)</label>
- <label><input type="radio" name="mode" value="live"> <b>Live squashfs</b>: filesystem.squashfs goes to an ext4 LIVE partition; vmlinuz + initrd go to the ESP (the initrd must sit next to the squashfs or kernel)</label>
- <label><input type="radio" name="mode" value="disk"> <b>Disk install</b>: rootfs is extracted to ext4 and booted like a normal OS (data persists; .tar.gz recommended)</label>
+ <label><input type="radio" name="mode" value="live"> <b>Live squashfs</b> (squashfs only): filesystem.squashfs is kept as-is on an ext4 LIVE partition and booted live through the initrd (initrd must sit next to the squashfs or kernel)</label>
+ <label><input type="radio" name="mode" value="disk"> <b>Disk install</b>: rootfs (.tar.gz / .cpio.gz / .squashfs) is extracted to ext4 and booted like a normal OS (data persists)</label>
  <div class="note" id="modenote"></div>
  <div class="row"><label style="flex:0;white-space:nowrap">Boot entry name</label><input type="text" id="bootname" value="ubuntu" style="max-width:200px;flex:0">
   <label style="flex:0;white-space:nowrap"><input type="checkbox" id="verify" checked> Verify gzip integrity before flashing</label></div>
@@ -399,11 +399,11 @@ function fill(sel_,items,withNone){sel_.innerHTML="";
  items.forEach(i=>{const o=document.createElement("option");o.value=i.path;o.textContent=i.label+(i.arch?"  ["+i.arch+"]":"");sel_.appendChild(o)})}
 
 function guess(){const r=$("rootfs").value,k=$("kernel").value;
- const m=/\.(squashfs|sqsh|sfs)$/.test(r)?"live":/\.(tar\.gz|tgz)$/.test(r)?"disk":(r&&k?"ram":"disk");document.querySelector(`input[name=mode][value=${m}]`).checked=true;modeNote()}
+ const m=/\.(squashfs|sqsh|sfs|tar\.gz|tgz)$/.test(r)?"disk":(r&&k?"ram":"disk");document.querySelector(`input[name=mode][value=${m}]`).checked=true;modeNote()}
 function modeNote(){const m=document.querySelector("input[name=mode]:checked").value;
  $("modenote").textContent=m==="ram"?"RAM mode: ESP defaults to 8 GiB, the rootfs (cpio.gz) must be under 4 GiB (FAT32 limit), and a vmlinuz is required."
  :m==="live"?"Live squashfs: ESP (1 GiB) holds GRUB + vmlinuz + initrd; the rest is an ext4 LIVE partition holding filesystem.squashfs. The initrd flavour (casper / live-boot / dracut) is detected automatically."
- :"Disk install: if the rootfs already has /boot/vmlinuz-*, its own kernel is used; your chosen vmlinuz is copied only when the rootfs has no kernel. cpio does not preserve xattr/ACL, so .tar.gz is recommended."}
+ :"Disk install: if the rootfs already has /boot/vmlinuz-*, its own kernel is used; your chosen vmlinuz (and the initrd next to a squashfs) is copied only when the rootfs has no kernel. cpio does not preserve xattr/ACL, so .tar.gz or .squashfs is recommended."}
 function pickKernel(){const r=$("rootfs").value;if(!r)return;const dir=r.substring(0,r.lastIndexOf("/"));
  const same=S.kernels.find(k=>k.path.substring(0,k.path.lastIndexOf("/"))===dir)||S.kernels[0];$("kernel").value=same?same.path:""}
 

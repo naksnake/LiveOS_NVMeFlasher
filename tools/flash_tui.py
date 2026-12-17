@@ -341,7 +341,7 @@ def auto_flash(cfg):
     opts = {"device": dev, "mode": mode, "boot_name": cfg.get("boot_name", "ubuntu"), "rootfs": rootfs_path,
             "kernel": kernel_path, "arch": "auto", "esp_size": cfg.get("esp_size", ""),
             "serial": cfg.get("serial", "auto"), "cmdline": "",
-            "initrd": core.find_initrd(rootfs_path, kernel_path) if mode == "live" else ""}
+            "initrd": core.find_initrd(rootfs_path, kernel_path) if rootfs_path.endswith(core.SQUASH_SUFFIXES) else ""}
     err = core.validate(opts)
     if err:
         out("auto: %s - falling back to the menu." % err)

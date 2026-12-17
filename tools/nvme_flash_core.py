@@ -27,7 +27,8 @@ REQUIRED_TOOLS = [("parted", "parted"), ("mkfs.vfat", "dosfstools"), ("mkfs.ext4
                   ("lsblk", "util-linux"), ("mount", "mount"), ("findmnt", "util-linux"),
                   ("cpio", "cpio"), ("tar", "tar"), ("gzip", "gzip")]
 RECOMMENDED_TOOLS = [("sgdisk", "gdisk"), ("pigz", "pigz"), ("fuser", "psmisc"), ("zstd", "zstd"),
-                     ("efibootmgr", "efibootmgr"), ("partprobe", "parted")]
+                     ("efibootmgr", "efibootmgr"), ("partprobe", "parted"),
+                     ("unsquashfs", "squashfs-tools")]
 
 
 def missing_tool_list(tools):
@@ -245,7 +246,7 @@ def scan_payload(extra_dirs=()):
 def guess_mode(rootfs_path, kernel_path):
     """squashfs -> live boot; cpio.gz + vmlinuz -> ram boot; tar.gz -> persistent disk install."""
     if rootfs_path and rootfs_path.endswith(SQUASH_SUFFIXES):
-        return "live"
+        return "disk"                                  # unpacked onto the NVMe like a tar.gz (Live mode is opt-in)
     if rootfs_path and rootfs_path.endswith((".tar.gz", ".tgz")):
         return "disk"
     if rootfs_path and kernel_path:
@@ -317,8 +318,8 @@ def validate(opts):
     is_sq = opts["rootfs"].endswith(SQUASH_SUFFIXES)
     if opts["mode"] == "live" and not is_sq:
         return "Live mode needs a .squashfs rootfs."
-    if is_sq and opts["mode"] != "live":
-        return "A .squashfs rootfs needs Live mode."
+    if is_sq and opts["mode"] == "ram":
+        return "RAM mode needs a .cpio.gz rootfs (a squashfs works in Disk or Live mode)."
     if opts["mode"] == "live":
         if not opts.get("kernel") or not os.path.isfile(opts["kernel"]):
             return "Live mode requires a vmlinuz."
