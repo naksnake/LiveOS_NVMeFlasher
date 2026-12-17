@@ -552,6 +552,8 @@ class Flasher:
             else:
                 die("missing tool: cpio (apt install cpio)")
 
+        self.verify_checksums()
+
         # inputs must not live on the disk that is about to be erased
         self.refuse_if_on_target(os.path.dirname(self.rootfs), "the rootfs archive being flashed")
         if self.kernel:
@@ -575,6 +577,83 @@ class Flasher:
                 die("ESP %s too small for rootfs+kernel (~%d MiB); raise ESP_SIZE" % (self.esp_size, need_mib))
             if rootfs_bytes >= 4 * 1024 ** 3:
                 die("cpio.gz is >= 4 GiB, too big for FAT32. Rebuild smaller (FIRMWARE_MODE=gpunic, SLIM_TOOLS=1) or use MODE disk")
+
+    def verify_checksums(self):
+        """If SHA256SUMS / <file>.sha256 sits next to an input file, verify it BEFORE the disk is touched."""
+        import hashlib
+        for path in [self.rootfs, self.kernel, self.initrd]:
+            if not path or not os.path.isfile(path):
+                continue
+            d, name = os.path.split(os.path.realpath(path))
+            want = None
+            for cand in (os.path.join(d, name + ".sha256"), os.path.join(d, "SHA256SUMS"), os.path.join(d, "sha256sums.txt")):
+                try:
+                    for line in open(cand, errors="replace"):
+                        parts = line.split()
+                        if len(parts) >= 2 and os.path.basename(parts[1].lstrip("*")) == name and len(parts[0]) == 64:
+                            want = parts[0].lower()
+                        elif len(parts) == 1 and len(parts[0]) == 64 and cand.endswith(".sha256"):
+                            want = parts[0].lower()
+                except OSError:
+                    continue
+                if want:
+                    break
+            if not want:
+                continue
+            h = hashlib.sha256()
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(8 << 20), b""):
+                    h.update(chunk)
+            if h.hexdigest() != want:
+                die("checksum mismatch for %s (expected %s, got %s). The file is damaged; nothing was written." % (name, want, h.hexdigest()))
+            info("checksum OK: %s" % name)
+
+    def verify_boot_files(self, root, efi_dir, label):
+        """After flashing: prove the pieces the firmware and GRUB need are really on the disk."""
+        arch_efi = "BOOTX64.EFI" if self.arch == "x86_64" else "BOOTAA64.EFI"
+        problems = []
+        loader = os.path.join(efi_dir, "EFI", "BOOT", arch_efi)
+        if not (os.path.isfile(loader) and os.path.getsize(loader) > 0):
+            problems.append("EFI loader missing: %s" % loader)
+        cfg = os.path.join(efi_dir if label != "disk" else root, "boot/grub/grub.cfg")
+        refs = []
+        try:
+            text = open(cfg, errors="replace").read()
+            if "menuentry" not in text:
+                problems.append("grub.cfg has no menu entry")
+            refs = re.findall(r"^\s*(?:linux|initrd)\s+(?:\([^)]*\))?(\S+)", text, re.M)
+        except OSError:
+            problems.append("grub.cfg missing: %s" % cfg)
+        base = root if label == "disk" else efi_dir
+
+        def resolve(path):                      # follow symlinks without escaping the target tree
+            p = os.path.join(base, path.lstrip("/"))
+            for _ in range(8):
+                if not os.path.islink(p):
+                    break
+                t = os.readlink(p)
+                p = os.path.join(base, t.lstrip("/")) if t.startswith("/") else os.path.join(os.path.dirname(p), t)
+            return p
+
+        for r in sorted(set(refs)):
+            if r.startswith("$"):
+                continue
+            rp = resolve(r)
+            if not (os.path.isfile(rp) and os.path.getsize(rp) > 0):
+                problems.append("grub.cfg references %s but it is missing or empty on the disk" % r)
+        if label == "disk":
+            try:
+                fst = open(os.path.join(root, "etc/fstab")).read()
+                ru = out(["blkid", "-s", "UUID", "-o", "value", self.p2]).strip()
+                if ru and ("UUID=" + ru) not in fst:
+                    problems.append("/etc/fstab does not contain the new root UUID")
+            except OSError:
+                problems.append("/etc/fstab missing")
+        if problems:
+            for pr in problems:
+                print("ERROR: boot check: " + pr, flush=True)
+            die("the disk would NOT boot (%d problem(s) above)" % len(problems))
+        info("boot check OK: EFI loader, grub.cfg and %d referenced boot file(s) are present" % len(set(refs)))
 
     def check_squashfs(self):
         """Validate the image BEFORE the disk is touched: superblock vs file size, then unsquashfs -s."""
@@ -976,6 +1055,7 @@ class Flasher:
         log("Result")
         if not self.dry:
             os.sync()
+            self.verify_boot_files(ROOT_MNT, efi_dir, "disk")
             print(out(["df", "-h", ROOT_MNT, efi_dir]), flush=True)
             for e in sorted(glob.glob(os.path.join(efi_dir, "EFI", "*"))):
                 info("EFI/" + os.path.basename(e))
@@ -1116,6 +1196,7 @@ class Flasher:
             with open(os.path.join(ESP_MNT, "boot/grub/grub.cfg"), "w") as f:
                 f.write("\n".join(cfg))
             os.sync()
+            self.verify_boot_files(ESP_MNT, ESP_MNT, "ram")
             print(out(["df", "-h", ESP_MNT]), flush=True)
         else:
             info("[dry-run] menuentry: linux /boot/%s/vmlinuz %s" % (self.boot_name, cmdline))
@@ -1174,6 +1255,9 @@ class Flasher:
             with open(os.path.join(ESP_MNT, "boot/grub/grub.cfg"), "w") as f:
                 f.write("\n".join(cfg))
             os.sync()
+            self.verify_boot_files(ROOT_MNT, ESP_MNT, "live")
+            if os.path.getsize(os.path.join(ESP_MNT, "boot", self.boot_name, "initrd.img")) != os.path.getsize(self.initrd):
+                die("initrd copy on the ESP differs in size from the source")
             print(out(["df", "-h", ESP_MNT, ROOT_MNT]), flush=True)
         else:
             info("[dry-run] menuentry: linux /boot/%s/vmlinuz %s" % (self.boot_name, cmdline))

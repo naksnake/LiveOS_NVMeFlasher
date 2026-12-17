@@ -280,6 +280,28 @@ if [ "$mode" != "none" ]; then
     n="$(xo -osirrox on -indev "$out" -extract /boot/grub/grub.cfg "$tmp/check.cfg" >/dev/null; grep -c "layerfs-path=$new_layer" "$tmp/check.cfg" || true)"
     echo "  OK: grub.cfg now references the new layer in $n place(s)"
 fi
+# every payload file must read back from the finished ISO byte for byte (catches truncated / altered copies)
+pfail=0
+payload_src=()
+if [ -n "$payload" ]; then
+    while IFS= read -r -d '' f; do payload_src+=("$f|/payload/${f#"$payload"/}"); done < <(find "$payload" -type f -print0)
+fi
+for f in "${rootfs_files[@]}" "${kernel_files[@]}"; do payload_src+=("$f|/payload/$(basename "$f")"); done
+for pair in "${payload_src[@]}"; do
+    src="${pair%%|*}"; dst="${pair#*|}"
+    rm -f "$tmp/readback"
+    xo -osirrox on -indev "$out" -extract "$dst" "$tmp/readback" >/dev/null || true
+    if [ -f "$tmp/readback" ] && cmp -s "$src" "$tmp/readback"; then
+        echo "  OK: $dst identical to the source ($(du -h "$src" | cut -f1))"
+    else
+        echo "  FAIL: $dst in the ISO differs from $src (corrupt or truncated)"; pfail=1
+    fi
+    rm -f "$tmp/readback"
+done
+if [ "$pfail" -ne 0 ]; then
+    rm -f "$out"
+    die "verification failed: the ISO was deleted so a damaged image is never written to a USB stick. Free disk space (tmp) and retry."
+fi
 [ "$fail" -eq 0 ] || echo "  >>> something above needs attention - test in a VM before writing a USB stick"
 
 echo "==> Done: $out ($(du -h "$out" | cut -f1))"

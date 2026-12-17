@@ -243,3 +243,11 @@ A `.squashfs` can be chosen like a `.tar.gz` / `.cpio.gz`; put it in the same pa
 | Live squashfs | Same layout without `toram`: boots straight from the NVMe. |
 
 **Identifiers are refreshed for the new disk.** The partitions get new UUIDs/PARTUUIDs, and a Disk install then rewrites `/etc/fstab` and `root=PARTUUID=` in `grub.cfg`, removes stale `root=`/`resume=` UUID arguments from `/etc/default/grub*`, sets `RESUME=none` in `/etc/initramfs-tools/conf.d/*`, deletes the image's old `grub.cfg`/`grubenv`, empties `/etc/machine-id` (regenerated on first boot), and lists any remaining old UUIDs in `crypttab`, `mdadm.conf` and `.swap`/`.mount` units as warnings. When the initrd comes from the payload, `noresume` is added to the kernel line. RAM and Live modes find the squashfs by directory and label (`LIVE`), not by UUID.
+
+## Recommended end-to-end procedure (squashfs)
+
+1. **Build the squashfs** and check it on the build machine: `unsquashfs -s filesystem.squashfs` must show a small, sane `Number of xattr ids`.
+2. **Checksums:** `cd <payload folder> && sha256sum filesystem.squashfs <kernel> <initrd> > SHA256SUMS`. Keep `SHA256SUMS` next to the files; the flasher verifies it before touching the disk.
+3. **Build the ISO** with `make_iso.sh --payload <folder>`. The build fails if tools cannot be bundled, and after writing the ISO every payload file is read back and compared byte for byte; on any difference the ISO is deleted.
+4. **Boot a VM (UEFI) with a virtual NVMe first**, flash, and boot the result once.
+5. **Flash.** Before the disk is wiped: checksums, squashfs superblock/xattr table, tool presence, free space. After flashing: EFI loader, `grub.cfg`, every kernel/initrd it references, the new root UUID in `/etc/fstab` are checked and a missing piece makes the run fail instead of producing an unbootable disk.
