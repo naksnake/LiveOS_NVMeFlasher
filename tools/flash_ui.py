@@ -78,8 +78,10 @@ def console_args(serial, arch):
     return "console=tty1" + (" console=%sn8" % serial if serial else "")
 
 
-def preview_cmdline(mode, serial, extra, arch):
+def preview_cmdline(mode, serial, extra, arch, squash=False):
     cons = console_args(serial, arch)
+    if mode == "ram" and squash:
+        return ("boot=casper|live|dracut + toram (auto-detected from the initrd) %s %s" % (cons, extra)).strip()
     if mode == "live":
         return ("boot=casper|live|dracut (auto-detected from the initrd) %s %s" % (cons, extra)).strip()
     if mode == "ram":
@@ -474,7 +476,7 @@ class UI:
     def next_mode(self):
         st = self.st
         if st.rootfs_path.endswith(core.SQUASH_SUFFIXES):
-            return "live" if st.mode == "disk" else "disk"   # squashfs: unpack to disk, or boot live from it
+            return {"disk": "ram", "ram": "live"}.get(st.mode, "disk")   # squashfs: disk -> RAM (toram) -> live
         return "disk" if st.mode == "ram" else "ram"
 
     def karch(self):
@@ -516,13 +518,13 @@ class UI:
                 at = self.A_SEL if cur == i else 0
                 self.put(y + i * 2, 1, ("> " if cur == i else "  ") + "%-18s" % lab[f], curses.A_BOLD)
                 self.put(y + i * 2, 22, (vals[f] or "").ljust(w - 24)[:w - 24], at if cur == i else self.A_DIM if not vals[f] else 0)
-            hints = {"mode": "SPACE switches mode (cpio.gz = RAM / Disk, tar.gz = Disk, squashfs = Disk / Live).",
+            hints = {"mode": "SPACE switches mode (cpio.gz = RAM / Disk, tar.gz = Disk, squashfs = Disk / RAM / Live).",
                      "name": "Name of the boot entry (letters, digits, - and _).",
                      "serial": "auto | none | ttyS0,115200 | ttyAMA0,115200   (serial / SOL console)",
                      "extra": "Added to the kernel command line (default: cmdline.txt in the payload).",
                      "esp": "Blank = automatic. Example: 8GiB.", "next": ""}
             self.put(y + 10, 3, hints[fields[cur]], self.A_DIM)
-            prev = preview_cmdline(st.mode, st.serial, st.extra, self.karch())
+            prev = preview_cmdline(st.mode, st.serial, st.extra, self.karch(), st.rootfs_path.endswith(core.SQUASH_SUFFIXES))
             self.put(h - 8, 1, "Kernel command line that will be written:", curses.A_BOLD)
             for n, chunk in enumerate([prev[i:i + w - 6] for i in range(0, len(prev), w - 6)][:3]):
                 self.put(h - 7 + n, 3, chunk, self.A_OK)
@@ -545,9 +547,10 @@ class UI:
                     err = core.validate({"device": "x", "mode": st.mode, "boot_name": st.boot_name, "rootfs": st.rootfs_path,
                                          "kernel": st.kernel_path, "esp_size": st.esp})
                     err = "" if err.startswith("Please select") else err
-                    if st.mode == "live" and not core.find_initrd(st.rootfs_path, st.kernel_path):
+                    is_sq = st.rootfs_path.endswith(core.SQUASH_SUFFIXES)
+                    if (st.mode == "live" or (st.mode == "ram" and is_sq)) and not core.find_initrd(st.rootfs_path, st.kernel_path):
                         err = "Live boot needs an initrd next to the squashfs / kernel."
-                    elif st.mode == "ram" and not st.rootfs_path.endswith((".cpio.gz", ".gz.cpio")):
+                    elif st.mode == "ram" and not is_sq and not st.rootfs_path.endswith((".cpio.gz", ".gz.cpio")):
                         err = "RAM boot needs a .cpio.gz rootfs - switch Mode or choose another rootfs."
                     elif st.mode == "ram" and not st.kernel_path:
                         err = "RAM boot needs a vmlinuz - go back and choose a kernel."
@@ -603,7 +606,7 @@ class UI:
             self.put(y, 2, "rootfs : %s" % os.path.basename(st.rootfs_path))
             self.put(y + 1, 2, "kernel : %s" % (os.path.basename(st.kernel_path) if st.kernel_path else "(inside the rootfs)"))
             self.put(y + 2, 2, "mode   : %s     boot entry: %s" % ({"ram": "RAM boot", "live": "Live squashfs"}.get(st.mode, "Disk install"), st.boot_name))
-            prev = preview_cmdline(st.mode, st.serial, st.extra, self.karch())
+            prev = preview_cmdline(st.mode, st.serial, st.extra, self.karch(), st.rootfs_path.endswith(core.SQUASH_SUFFIXES))
             self.put(y + 3, 2, "cmdline: %s" % prev[: w - 12], self.A_OK)
             if len(disks) > 1:
                 self.put(y + 4, 2, "The %d disks are flashed one after another." % len(disks), self.A_WARN)
@@ -627,7 +630,7 @@ class UI:
         opts_base = {"mode": st.mode, "boot_name": st.boot_name, "rootfs": st.rootfs_path, "kernel": st.kernel_path,
                      "arch": "auto", "esp_size": st.esp, "serial": st.serial, "cmdline": st.extra,
                      "initrd": core.find_initrd(st.rootfs_path, st.kernel_path) if st.rootfs_path.endswith(core.SQUASH_SUFFIXES) else ""}
-        stages = {"ram": core.STAGES_RAM, "live": core.STAGES_LIVE}.get(st.mode, core.STAGES_DISK)
+        stages = core.stages_for(st.mode, st.rootfs_path)
         total = len(disks)
         aborted = False
 

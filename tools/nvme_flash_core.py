@@ -263,6 +263,13 @@ def nearest_kernel(rootfs_path, kernels):
     return kernels[0][0] if kernels else ""
 
 
+def stages_for(mode, rootfs_path):
+    """Progress table for the backend's output of this mode (RAM + squashfs prints the live-boot steps)."""
+    if mode == "live" or (mode == "ram" and rootfs_path.endswith(SQUASH_SUFFIXES)):
+        return STAGES_LIVE
+    return STAGES_RAM if mode == "ram" else STAGES_DISK
+
+
 def find_initrd(rootfs_path, kernel_path=""):
     """initrd / initramfs file next to the chosen rootfs or kernel ('' if none)."""
     dirs = []
@@ -318,14 +325,12 @@ def validate(opts):
     is_sq = opts["rootfs"].endswith(SQUASH_SUFFIXES)
     if opts["mode"] == "live" and not is_sq:
         return "Live mode needs a .squashfs rootfs."
-    if is_sq and opts["mode"] == "ram":
-        return "RAM mode needs a .cpio.gz rootfs (a squashfs works in Disk or Live mode)."
-    if opts["mode"] == "live":
+    if opts["mode"] == "live" or (opts["mode"] == "ram" and is_sq):
         if not opts.get("kernel") or not os.path.isfile(opts["kernel"]):
             return "Live mode requires a vmlinuz."
         if not opts.get("initrd") or not os.path.isfile(opts["initrd"]):
             return "Live mode requires an initrd (put it next to the squashfs)."
-    if opts["mode"] == "ram":
+    if opts["mode"] == "ram" and not is_sq:
         if not opts["rootfs"].endswith((".cpio.gz", ".gz.cpio")):
             return "RAM mode needs a .cpio.gz rootfs."
         if not opts.get("kernel") or not os.path.isfile(opts["kernel"]):

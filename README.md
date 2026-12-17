@@ -229,3 +229,15 @@ The tool refuses a vmlinuz whose architecture differs from the running live syst
 - **Secure Boot:** the official ISO can boot with Secure Boot on, because the kernel, initrd and shim are untouched. The GRUB that the backend installs on the NVMe is unsigned, so Secure Boot must be off on the target machine.
 - **Large files:** a single file of 4 GiB or more is stored with ISO-9660 level 3. If some firmware cannot read it, put the payload on a second USB partition labelled `PAYLOAD`; the flasher mounts and scans it.
 - **Console language:** the text UI is English and ASCII only.
+
+## Squashfs rootfs
+
+A `.squashfs` can be chosen like a `.tar.gz` / `.cpio.gz`; put it in the same payload folder as `vmlinuz` and an initrd (`*initrd*`).
+
+| Mode | What happens |
+|---|---|
+| Disk install (default) | `unsquashfs` onto the NVMe ext4 root. The image's own `/boot/vmlinuz-*` is used; the kernel and initrd from the payload are used only when the image has none. |
+| RAM boot | `filesystem.squashfs` goes to an ext4 `LIVE` partition, kernel + initrd to the ESP, and `toram` (casper / live-boot) or `rd.live.ram=1` (dracut) makes the initrd load it into RAM. Changes are lost on reboot; the machine needs more RAM than the squashfs. |
+| Live squashfs | Same layout without `toram`: boots straight from the NVMe. |
+
+**Identifiers are refreshed for the new disk.** The partitions get new UUIDs/PARTUUIDs, and a Disk install then rewrites `/etc/fstab` and `root=PARTUUID=` in `grub.cfg`, removes stale `root=`/`resume=` UUID arguments from `/etc/default/grub*`, sets `RESUME=none` in `/etc/initramfs-tools/conf.d/*`, deletes the image's old `grub.cfg`/`grubenv`, empties `/etc/machine-id` (regenerated on first boot), and lists any remaining old UUIDs in `crypttab`, `mdadm.conf` and `.swap`/`.mount` units as warnings. When the initrd comes from the payload, `noresume` is added to the kernel line. RAM and Live modes find the squashfs by directory and label (`LIVE`), not by UUID.

@@ -264,7 +264,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({"error": "A job is already running."}, 409)
                 JOB.reset()
                 JOB.running, JOB.dry, JOB.t0 = True, dry, time.time()
-                JOB.stages = {"ram": core.STAGES_RAM, "live": core.STAGES_LIVE}.get(opts["mode"], core.STAGES_DISK)
+                JOB.stages = core.stages_for(opts["mode"], opts["rootfs"])
             threading.Thread(target=run_job, args=(opts, dry, verify), daemon=True).start()
             return self.send_json({"ok": True})
         if path == "/api/cancel":
@@ -348,7 +348,7 @@ dialog::backdrop{background:rgba(0,0,0,.55)}.parts{white-space:pre;font:12.5px u
 </section>
 
 <section><h2>3. Flash mode</h2>
- <label><input type="radio" name="mode" value="ram"> <b>RAM boot</b>: vmlinuz + cpio.gz are placed on the ESP and loaded by GRUB as initramfs (changes vanish on reboot; remaining space becomes a data partition)</label>
+ <label><input type="radio" name="mode" value="ram"> <b>RAM boot</b>: cpio.gz (+ vmlinuz) is placed on the ESP and loaded by GRUB as initramfs; a .squashfs (+ vmlinuz + initrd) is copied into RAM at boot (toram). Changes vanish on reboot</label>
  <label><input type="radio" name="mode" value="live"> <b>Live squashfs</b> (squashfs only): filesystem.squashfs is kept as-is on an ext4 LIVE partition and booted live through the initrd (initrd must sit next to the squashfs or kernel)</label>
  <label><input type="radio" name="mode" value="disk"> <b>Disk install</b>: rootfs (.tar.gz / .cpio.gz / .squashfs) is extracted to ext4 and booted like a normal OS (data persists)</label>
  <div class="note" id="modenote"></div>
@@ -401,7 +401,7 @@ function fill(sel_,items,withNone){sel_.innerHTML="";
 function guess(){const r=$("rootfs").value,k=$("kernel").value;
  const m=/\.(squashfs|sqsh|sfs|tar\.gz|tgz)$/.test(r)?"disk":(r&&k?"ram":"disk");document.querySelector(`input[name=mode][value=${m}]`).checked=true;modeNote()}
 function modeNote(){const m=document.querySelector("input[name=mode]:checked").value;
- $("modenote").textContent=m==="ram"?"RAM mode: ESP defaults to 8 GiB, the rootfs (cpio.gz) must be under 4 GiB (FAT32 limit), and a vmlinuz is required."
+ $("modenote").textContent=m==="ram"?"RAM mode: with a cpio.gz the ESP defaults to 8 GiB, the rootfs must be under 4 GiB (FAT32 limit) and a vmlinuz is required. With a squashfs the ESP holds only kernel + initrd (1 GiB), the squashfs sits on an ext4 LIVE partition and is loaded into RAM at boot, so the machine needs more RAM than the squashfs size."
  :m==="live"?"Live squashfs: ESP (1 GiB) holds GRUB + vmlinuz + initrd; the rest is an ext4 LIVE partition holding filesystem.squashfs. The initrd flavour (casper / live-boot / dracut) is detected automatically."
  :"Disk install: if the rootfs already has /boot/vmlinuz-*, its own kernel is used; your chosen vmlinuz (and the initrd next to a squashfs) is copied only when the rootfs has no kernel. cpio does not preserve xattr/ACL, so .tar.gz or .squashfs is recommended."}
 function pickKernel(){const r=$("rootfs").value;if(!r)return;const dir=r.substring(0,r.lastIndexOf("/"));
