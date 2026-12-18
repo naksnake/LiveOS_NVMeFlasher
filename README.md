@@ -252,6 +252,24 @@ A `.squashfs` can be chosen like a `.tar.gz` / `.cpio.gz`; put it in the same pa
 4. **Boot a VM (UEFI) with a virtual NVMe first**, flash, and boot the result once.
 5. **Flash.** Before the disk is wiped: checksums, squashfs superblock/xattr table, tool presence, free space. After flashing: EFI loader, `grub.cfg`, every kernel/initrd it references, the new root UUID in `/etc/fstab` are checked and a missing piece makes the run fail instead of producing an unbootable disk.
 
+## Extra files for /root (`payload/extra/`)
+
+Any `*.tar.gz` (also `.tgz`, `.tar.xz`, `.tar.bz2`, `.tar.zst`, `.tar`) in the `extra/` sub-folder of the payload is installed by a **Disk install** automatically, no selection needed:
+
+```
+payload/
+  filesystem.squashfs
+  vmlinuz
+  extra/
+    file.xxx.tar.gz      ->  unpacked into /root/   (files owned by root, modes kept)
+                             and the original kept as /root/extra/file.xxx.tar.gz
+```
+
+- A top-level folder inside the archive ends up as `/root/<folder>/`; archive paths are relative to `/root`.
+- The archives are checked before the disk is wiped (readable by `tar`, and against `/payload/SHA256SUMS`, which `make_iso.sh` also creates for them); a broken one stops the run with nothing written.
+- They are not offered as rootfs images, and RAM / Live modes ignore them (they say so in the log).
+- The step runs right after the rootfs is unpacked, so the archive wins over same-named files from the rootfs.
+
 ## Kernel only (squashfs + vmlinuz, no initrd)
 
 A Disk install does not need an initrd when the kernel has NVMe, ext4 and GPT support built in (`CONFIG_BLK_DEV_NVME=y`, `CONFIG_EXT4_FS=y`, `CONFIG_EFI_PARTITION=y`). The payload can then be just `filesystem.squashfs` + the kernel; on the initrd screen pick `none`. The flasher reads the build config embedded in the kernel (CONFIG_IKCONFIG) before anything is wiped and prints either "this kernel boots without an initrd" or, if those drivers are modules and no initrd was chosen, stops with nothing written. A kernel without an embedded config only gets a warning. A kernel-only install gets `root=PARTUUID=...` in `grub.cfg`, and `update-grub` is not run in the chroot, so the entry cannot be replaced by one with `root=UUID=` (which only an initrd can resolve). If the payload also has an initrd it is offered and used as before.

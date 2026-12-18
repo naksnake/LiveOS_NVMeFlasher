@@ -314,6 +314,28 @@ def elf_arch(path):
     return {0x3E: "x86_64", 0xB7: "arm64"}.get(int.from_bytes(head[18:20], "little"))
 
 
+EXTRA_DIRNAME = "extra"
+EXTRA_SUFFIXES = (".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tar")
+EXTRA_DEST = "root"                     # extracted into /root of the installed system; originals go to /root/extra/
+
+
+def find_extra_archives(*dirs):
+    """Archives in <dir>/extra/ for the directories given (payload folder of the rootfs / kernel)."""
+    found, seen = [], set()
+    for d in dirs:
+        if not d:
+            continue
+        sub = os.path.join(d, EXTRA_DIRNAME)
+        if not os.path.isdir(sub):
+            continue
+        for n in sorted(os.listdir(sub)):
+            p = os.path.join(sub, n)
+            if n.endswith(EXTRA_SUFFIXES) and os.path.isfile(p) and os.path.realpath(p) not in seen:
+                seen.add(os.path.realpath(p))
+                found.append(p)
+    return found
+
+
 def _unpack_any(blob):
     """Decompress a kernel payload (gzip / xz / bzip2 / lzma / zstd); None when unknown or broken."""
     import zlib, lzma, bz2
@@ -622,6 +644,7 @@ class Flasher:
             else:
                 die("missing tool: cpio (apt install cpio)")
 
+        self.collect_extras()
         self.check_kernel_boot()
         self.stable_read_check()
         self.verify_checksums()
@@ -671,6 +694,51 @@ class Flasher:
         else:
             info("kernel check: %s are modules - the initrd is required" % ", ".join(missing))
 
+    def collect_extras(self):
+        """payload/extra/*.tar.gz -> unpacked into /root of the installed system (Disk install only)."""
+        self.extras = find_extra_archives(os.path.dirname(self.rootfs_name), os.path.dirname(self.rootfs),
+                                          os.path.dirname(self.kernel) if self.kernel else "")
+        if not self.extras:
+            return
+        if self.mode != "disk":
+            info("NOTE: %d archive(s) in payload/%s are only installed by a Disk install; ignored in %s mode"
+                 % (len(self.extras), EXTRA_DIRNAME, self.mode))
+            self.extras = []
+            return
+        for p in self.extras:                                   # a broken archive must stop the run BEFORE the wipe
+            cp = subprocess.run(["tar", "-tf", p], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, text=True)
+            if cp.returncode != 0:
+                die("extra archive %s is not a readable tar archive (%s). Nothing was written."
+                    % (os.path.basename(p), (cp.stderr.strip().splitlines() or ["?"])[-1]))
+            self.refuse_if_on_target(os.path.dirname(os.path.realpath(p)), "an extra archive")
+        info("extras: %s -> /%s (originals kept in /%s/%s)"
+             % (", ".join(os.path.basename(p) for p in self.extras), EXTRA_DEST, EXTRA_DEST, EXTRA_DIRNAME))
+
+    def install_extras(self):
+        """Copy each extra archive to /root/extra/ and unpack it into /root (ownership root, modes kept)."""
+        if not getattr(self, "extras", None):
+            return
+        log("Installing %d extra archive(s) into /%s" % (len(self.extras), EXTRA_DEST))
+        dest = os.path.join(ROOT_MNT, EXTRA_DEST)
+        keep = os.path.join(dest, EXTRA_DIRNAME)
+        if self.dry:
+            for p in self.extras:
+                info("[dry-run] copy %s -> /%s/%s/ and tar -xf into /%s" % (os.path.basename(p), EXTRA_DEST, EXTRA_DIRNAME, EXTRA_DEST))
+            return
+        fresh = not os.path.isdir(dest)
+        os.makedirs(keep, exist_ok=True)
+        if fresh:
+            os.chmod(dest, 0o700)
+        for p in self.extras:
+            name = os.path.basename(p)
+            shutil.copy2(p, os.path.join(keep, name))
+            rc = subprocess.call(["tar", "-xf", p, "-C", dest, "--no-same-owner", "--no-overwrite-dir", "-p"], stdin=subprocess.DEVNULL)
+            if rc != 0:
+                die("unpacking extra archive %s into /%s failed (tar exit %d)" % (name, EXTRA_DEST, rc))
+            info("installed %s" % name)
+        os.sync()
+
     def stable_read_check(self):
         """Read the head and tail of every input twice (page cache dropped in between). Different bytes for the
         same offset mean the medium (USB stick, Ventoy mapping, cable, port) is unreliable: stop BEFORE the wipe."""
@@ -717,12 +785,15 @@ class Flasher:
         then healed, while a file that is really damaged still stops the run with nothing written."""
         import hashlib
         missing = []
-        for path in [self.rootfs, self.kernel, self.initrd]:
+        for path in [self.rootfs, self.kernel, self.initrd] + list(getattr(self, "extras", None) or []):
             if not path or not os.path.isfile(path):
                 continue
             d, name = os.path.split(os.path.realpath(path))
             want = None
-            for cand in (os.path.join(d, name + ".sha256"), os.path.join(d, "SHA256SUMS"), os.path.join(d, "sha256sums.txt")):
+            cands = [os.path.join(d, name + ".sha256"), os.path.join(d, "SHA256SUMS"), os.path.join(d, "sha256sums.txt")]
+            if os.path.basename(d) == EXTRA_DIRNAME:
+                cands.append(os.path.join(os.path.dirname(d), "SHA256SUMS"))
+            for cand in cands:
                 try:
                     for line in open(cand, errors="replace"):
                         parts = line.split()
@@ -946,6 +1017,8 @@ class Flasher:
         if self.mode == "disk" and self.rootfs_type == "cpio":
             print(" NOTE           : cpio carries no xattrs/ACLs/file capabilities (setcap);")
             print("                  for a disk install rootfs.tar.gz is the better input.")
+        if getattr(self, "extras", None):
+            print(" Extra archives : %s  -> /%s" % (", ".join(os.path.basename(p) for p in self.extras), EXTRA_DEST))
         print(" Kernel         : %s" % (self.kernel or "(from archive /boot)"))
         print(" Initrd         : %s" % (self.initrd or "(from archive /boot)"))
         print(" Console        : %s" % self.console_args)
@@ -1137,6 +1210,7 @@ class Flasher:
             sh(["mkdir", "-p", os.path.join(ROOT_MNT, d)], dry=self.dry)
         if not self.dry:
             os.chmod(os.path.join(ROOT_MNT, "tmp"), 0o1777)
+        self.install_extras()
 
         log("Mounting ESP at /boot/efi")
         sh(["mount", self.p1, os.path.join(ROOT_MNT, "boot/efi")], dry=self.dry)

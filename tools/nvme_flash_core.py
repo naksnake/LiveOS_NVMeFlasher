@@ -354,6 +354,8 @@ def scan_payload(extra_dirs=(), initrds=False):
             depth = cur[len(base):].count(os.sep)
             if depth >= 3:
                 dirs[:] = []
+            if "extra" in dirs:                                 # payload/extra/*.tar.gz go to /root, they are not rootfs images
+                dirs.remove("extra")
             for f in sorted(files):
                 p = os.path.join(cur, f)
                 try:
