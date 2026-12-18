@@ -262,7 +262,7 @@ payload/
   vmlinuz
   extra/
     file.xxx.tar.gz      ->  unpacked into /root/   (files owned by root, modes kept)
-                             and the original kept as /root/extra/file.xxx.tar.gz
+                             and the original kept as /root/file.xxx.tar.gz
 ```
 
 - A top-level folder inside the archive ends up as `/root/<folder>/`; archive paths are relative to `/root`.

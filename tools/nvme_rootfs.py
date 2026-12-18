@@ -316,7 +316,7 @@ def elf_arch(path):
 
 EXTRA_DIRNAME = "extra"
 EXTRA_SUFFIXES = (".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tar")
-EXTRA_DEST = "root"                     # extracted into /root of the installed system; originals go to /root/extra/
+EXTRA_DEST = "root"                     # extracted into /root of the installed system; the originals are kept there too
 
 
 def find_extra_archives(*dirs):
@@ -712,27 +712,26 @@ class Flasher:
                 die("extra archive %s is not a readable tar archive (%s). Nothing was written."
                     % (os.path.basename(p), (cp.stderr.strip().splitlines() or ["?"])[-1]))
             self.refuse_if_on_target(os.path.dirname(os.path.realpath(p)), "an extra archive")
-        info("extras: %s -> /%s (originals kept in /%s/%s)"
-             % (", ".join(os.path.basename(p) for p in self.extras), EXTRA_DEST, EXTRA_DEST, EXTRA_DIRNAME))
+        info("extras: %s -> /%s (originals kept there too)"
+             % (", ".join(os.path.basename(p) for p in self.extras), EXTRA_DEST))
 
     def install_extras(self):
-        """Copy each extra archive to /root/extra/ and unpack it into /root (ownership root, modes kept)."""
+        """Copy each extra archive to /root and unpack it into /root (ownership root, modes kept)."""
         if not getattr(self, "extras", None):
             return
         log("Installing %d extra archive(s) into /%s" % (len(self.extras), EXTRA_DEST))
         dest = os.path.join(ROOT_MNT, EXTRA_DEST)
-        keep = os.path.join(dest, EXTRA_DIRNAME)
         if self.dry:
             for p in self.extras:
-                info("[dry-run] copy %s -> /%s/%s/ and tar -xf into /%s" % (os.path.basename(p), EXTRA_DEST, EXTRA_DIRNAME, EXTRA_DEST))
+                info("[dry-run] copy %s -> /%s/ and tar -xf into /%s" % (os.path.basename(p), EXTRA_DEST, EXTRA_DEST))
             return
         fresh = not os.path.isdir(dest)
-        os.makedirs(keep, exist_ok=True)
+        os.makedirs(dest, exist_ok=True)
         if fresh:
             os.chmod(dest, 0o700)
         for p in self.extras:
             name = os.path.basename(p)
-            shutil.copy2(p, os.path.join(keep, name))
+            shutil.copy2(p, os.path.join(dest, name))
             rc = subprocess.call(["tar", "-xf", p, "-C", dest, "--no-same-owner", "--no-overwrite-dir", "-p"], stdin=subprocess.DEVNULL)
             if rc != 0:
                 die("unpacking extra archive %s into /%s failed (tar exit %d)" % (name, EXTRA_DEST, rc))
@@ -944,7 +943,7 @@ class Flasher:
                     if raw2 != raw:
                         info("the same bytes read twice DIFFER: %s vs %s" % (raw.hex(), raw2.hex()))
                         die("%s: the boot medium returns unstable data (USB stick / port / cable). Try another stick "
-                            "or port, or keep the payload on a separate reliable partition. Nothing was written."
+                            "or port, or re-write the USB stick. Nothing was written."
                             % self.rootfs_name)
                     info("xattr table bytes read here  : %s" % raw.hex())
                     info("last 64 bytes of the file    : %s" % tail.hex())
