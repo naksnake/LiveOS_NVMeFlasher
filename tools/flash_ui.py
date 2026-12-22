@@ -368,7 +368,7 @@ class UI:
     def disk_rows(self):
         rows = []
         for d in self.st.disks:
-            l1 = "%-14s %9s  %-26s S/N %s" % (d.path, core.human(d.size), d.model[:26], d.serial[:18])
+            l1 = "%-14s %9s  %-5s %-22s S/N %s" % (d.path, core.human(d.size), d.kind(), d.model[:22], d.serial[:16])
             if d.live_medium:
                 l2 = "LIVE MEDIUM - this is the boot device, cannot be selected"
             elif d.mountpoints():
@@ -387,11 +387,11 @@ class UI:
             cursor = min(cursor, max(0, len(rows) - 1))
             marked = {i for i, d in enumerate(st.disks) if d.path in st.selected}
             disabled = {i for i, d in enumerate(st.disks) if d.live_medium}
-            title = "Select the NVMe disk(s) to ERASE and flash   (%s, %d selected)" % (
-                "all disks" if st.show_all else "NVMe only", len(st.selected))
-            keys = "SPACE select  ENTER next  a all/NVMe  * all  r refresh  p boot/power"
+            title = "Select the disk(s) to ERASE and flash   (%s, %d selected)" % (
+                "all disks" if st.show_all else "NVMe + USB", len(st.selected))
+            keys = "SPACE select  ENTER next  a all/NVMe+USB  * all  r rescan  p boot/power"
             if self.missing:
-                keys = "SPACE select  ENTER next  a all/NVMe  * all  r refresh  i INSTALL  p power"
+                keys = "SPACE select  ENTER next  a all/NVMe+USB  * all  r rescan  i INSTALL  p power"
             act, cursor = self.choose_list(1, title, keys, rows, cursor, marked, multi=True, disabled=disabled)
             if act == "space" and rows:
                 d = st.disks[cursor]

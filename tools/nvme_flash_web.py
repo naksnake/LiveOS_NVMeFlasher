@@ -131,7 +131,7 @@ def env_check():
 def disk_json(d):
     return {"path": d.path, "name": d.name, "size": d.size, "size_h": core.human(d.size),
             "model": d.model, "serial": d.serial, "tran": d.tran, "live": d.live_medium,
-            "mounts": d.mountpoints(), "parts": d.partition_text(), "nvme": d.is_nvme()}
+            "mounts": d.mountpoints(), "parts": d.partition_text(), "nvme": d.is_nvme(), "kind": d.kind()}
 
 
 def state(show_all, rescan):
@@ -340,9 +340,9 @@ dialog::backdrop{background:rgba(0,0,0,.55)}.parts{white-space:pre;font:12.5px u
 <h1>NVMe Rootfs Flash Tool</h1>
 <div id="envwarn" class="note" style="display:none"></div>
 
-<section><h2>1. Select the target NVMe disk (the whole disk will be ERASED)</h2>
+<section><h2>1. Select the target disk - NVMe or USB (the whole disk will be ERASED)</h2>
  <table><thead><tr><th></th><th>Device</th><th>Size</th><th>Model</th><th>Serial</th><th>Status</th></tr></thead><tbody id="disks"></tbody></table>
- <div class="row" style="margin-top:8px"><label style="flex:0"><input type="checkbox" id="all"> Show all disks (incl. SATA / USB)</label><span></span><button id="refresh" style="flex:0;white-space:nowrap">Refresh</button></div>
+ <div class="row" style="margin-top:8px"><label style="flex:0"><input type="checkbox" id="all"> Show all disks (incl. SATA, SAS, MMC)</label><span></span><button id="refresh" style="flex:0;white-space:nowrap">Refresh</button></div>
  <div class="parts" id="parts" style="margin-top:8px">(select a disk)</div>
 </section>
 
@@ -396,7 +396,7 @@ function drawDisks(){const tb=$("disks");tb.innerHTML="";
  S.disks.forEach(d=>{const tr=document.createElement("tr");
   const state=d.live?"Current boot media (forbidden)":(d.mounts.length?"Mounted: "+d.mounts.slice(0,2).join(","):"Available");
   tr.className="disk"+(d.live?" off":"")+(sel&&sel.path===d.path?" sel":"");
-  tr.innerHTML=`<td><input type="radio" ${sel&&sel.path===d.path?"checked":""} ${d.live?"disabled":""}></td><td>${esc(d.path)}</td><td>${esc(d.size_h)}</td><td>${esc(d.model)}</td><td>${esc(d.serial)}</td><td class="${d.live?"bad":""}">${esc(state)}</td>`;
+  tr.innerHTML=`<td><input type="radio" ${sel&&sel.path===d.path?"checked":""} ${d.live?"disabled":""}></td><td>${esc(d.path)} <span class="mut">${esc(d.kind||"")}</span></td><td>${esc(d.size_h)}</td><td>${esc(d.model)}</td><td>${esc(d.serial)}</td><td class="${d.live?"bad":""}">${esc(state)}</td>`;
   if(!d.live)tr.onclick=()=>{sel=d;drawDisks();$("parts").textContent="Current contents (will be ERASED):\n"+d.parts};tb.appendChild(tr)})}
 
 function fill(sel_,items,withNone,noneText){sel_.innerHTML="";
@@ -416,7 +416,7 @@ function pickKernel(){const r=$("rootfs").value;if(!r)return;const dir=r.substri
 async function load(rescan){const j=await api("/api/state?all="+($("all").checked?1:0)+"&rescan="+(rescan?1:0));S=j;
  const keep=sel&&j.disks.find(d=>d.path===sel.path&&!d.live);sel=keep||null;
  const usable=j.disks.filter(d=>!d.live);if(!sel&&usable.length===1){sel=usable[0];$("parts").textContent="Current contents (will be ERASED):\n"+sel.parts}
- if(!sel)$("parts").textContent=usable.length?"(select a disk)":"No usable NVMe disk found.";
+ if(!sel)$("parts").textContent=usable.length?"(select a disk)":"No usable NVMe / USB disk found.";
  drawDisks();const pr=$("rootfs").value;fill($("rootfs"),j.rootfs,false);if(pr)$("rootfs").value=pr;
  const pi=$("initrd").value;fill($("initrd"),j.initrds,true,"(none - kernel only, or the initrd inside the rootfs)");
  const pk=$("kernel").value;fill($("kernel"),j.kernels,true);if(!pr||!j.rootfs.some(r=>r.path===pr))pickKernel();else if(pk){$("kernel").value=pk;if(pi)$("initrd").value=pi}

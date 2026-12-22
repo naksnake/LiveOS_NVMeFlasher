@@ -154,6 +154,25 @@ class Disk:
     def is_nvme(self):
         return self.tran == "nvme" or self.name.startswith("nvme")
 
+    def is_usb(self):
+        return self.tran == "usb"
+
+    def kind(self):
+        """Short transport label for the menus: NVMe / USB / SATA / ..."""
+        if self.is_nvme():
+            return "NVMe"
+        return {"usb": "USB", "sata": "SATA", "ata": "SATA", "sas": "SAS", "mmc": "MMC"}.get(self.tran, (self.tran or "disk").upper()[:5])
+
+    def has_label(self, *labels):
+        """True when any partition on this disk carries one of the labels (case-insensitive)."""
+        want = {l.lower() for l in labels}
+
+        def walk(n):
+            if (n.get("label") or "").lower() in want:
+                return True
+            return any(walk(c) for c in n.get("children") or [])
+        return any(walk(c) for c in self.children)
+
 
 def parse_lsblk(text):
     """lsblk -J output -> list[Disk] (whole disks only, read-only ones dropped)."""
@@ -187,7 +206,11 @@ def live_medium_disks():
     return result
 
 
-def list_disks(show_all=False):
+BOOT_STICK_LABELS = ("Ventoy", "VTOYEFI")       # a Ventoy stick is the machine's boot medium: never a flash target
+
+
+def list_disks(show_all=False, usb=True):
+    """NVMe and USB disks by default (usb=False: NVMe only); show_all adds SATA, SAS, MMC, ..."""
     text = run_out(["lsblk", "-J", "-b", "-o",
                     "NAME,PATH,SIZE,MODEL,SERIAL,TRAN,TYPE,RM,RO,FSTYPE,LABEL,MOUNTPOINTS"])
     if not text:                                        # old util-linux without MOUNTPOINTS
@@ -196,8 +219,8 @@ def list_disks(show_all=False):
     disks = parse_lsblk(text)
     busy = live_medium_disks()
     for d in disks:
-        d.live_medium = os.path.realpath(d.path) in busy
-    return [d for d in disks if show_all or d.is_nvme()]
+        d.live_medium = os.path.realpath(d.path) in busy or d.has_label(*BOOT_STICK_LABELS)
+    return [d for d in disks if show_all or d.is_nvme() or (usb and d.is_usb())]
 
 
 DATA_FSTYPES = ("iso9660", "udf", "vfat", "exfat", "ext4", "ext3", "ext2", "ntfs", "ntfs3", "fuseblk", "btrfs", "xfs")
@@ -461,7 +484,7 @@ def build_command(backend, opts, dry_run):
 def validate(opts):
     """Return an error message or ''."""
     if not opts.get("device"):
-        return "Please select a target NVMe disk first."
+        return "Please select a target disk first."
     if not opts.get("rootfs") or not os.path.isfile(opts["rootfs"]):
         return "rootfs file not found; please choose or browse."
     if not opts["rootfs"].endswith(ROOTFS_SUFFIXES):

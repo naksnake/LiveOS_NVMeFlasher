@@ -252,6 +252,16 @@ A `.squashfs` can be chosen like a `.tar.gz` / `.cpio.gz`; put it in the same pa
 4. **Boot a VM (UEFI) with a virtual NVMe first**, flash, and boot the result once.
 5. **Flash.** Before the disk is wiped: checksums, squashfs superblock/xattr table, tool presence, free space. After flashing: EFI loader, `grub.cfg`, every kernel/initrd it references, the new root UUID in `/etc/fstab` are checked and a missing piece makes the run fail instead of producing an unbootable disk.
 
+## USB devices as the target
+
+The disk list shows **NVMe and USB disks** (each row has its transport: `NVMe`, `USB`); `a` / the "Show all" box adds SATA, SAS and MMC. `r` rescans, so a stick plugged in after boot appears. The result is the same as on an NVMe: GPT, ESP + ext4, GRUB on the removable path `\EFI\BOOT\BOOT*.EFI`, so the stick boots on any UEFI machine.
+
+- **The boot medium is never offered:** the disk behind `/cdrom` is marked "LIVE MEDIUM", and so is any disk with a partition labelled `Ventoy` or `VTOYEFI`.
+- **Unattended mode (`nvmeflash.auto=1`) still picks only a single NVMe disk;** to flash a USB stick unattended, name it: `nvmeflash.device=/dev/sdX`.
+- **Capacity is checked before the wipe:** a disk smaller than the compressed image + ESP is refused; one smaller than ~3x the image gets a warning (the unpacked tree is usually 2-3x bigger).
+- **Kernel-only (no initrd) on USB** needs the USB driver built in (`BLK_DEV_SD`, `USB_STORAGE` or `USB_UAS`, `USB_XHCI_HCD` or `USB_EHCI_HCD`); the kernel check reports it before anything is written. `rootwait` is added to the kernel line for USB targets and for kernel-only boots, because those disks appear after the kernel has started looking for root.
+- Flash only a stick you can afford to erase: the whole device is wiped, exactly like an NVMe.
+
 ## Extra files for /root (`payload/extra/`)
 
 Any `*.tar.gz` (also `.tgz`, `.tar.xz`, `.tar.bz2`, `.tar.zst`, `.tar`) in the `extra/` sub-folder of the payload is installed by a **Disk install** automatically, no selection needed:

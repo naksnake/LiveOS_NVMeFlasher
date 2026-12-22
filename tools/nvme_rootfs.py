@@ -420,6 +420,7 @@ class Flasher:
         self.dry = bool(cfg["DRY_RUN"])
         self.dev = cfg["DEVICE"]
         self.dev_real = os.path.realpath(self.dev)
+        self.tran = ""                                   # lsblk TRAN of the target: nvme / usb / sata ...
         self.mode = cfg["MODE"]
         self.boot_name = cfg["BOOT_NAME"]
         self.arch_cfg = cfg["ARCH"] or "auto"
@@ -531,7 +532,10 @@ class Flasher:
             die("Block device not found: %s" % self.dev)
         dev_type = out(["lsblk", "-dno", "TYPE", self.dev]).strip()
         if dev_type not in ("disk", "loop"):
-            die("%s is not a whole disk (type: %s). Use /dev/nvmeXn1, not a partition." % (self.dev, dev_type or "unknown"))
+            die("%s is not a whole disk (type: %s). Use /dev/nvmeXn1 or /dev/sdX, not a partition." % (self.dev, dev_type or "unknown"))
+        self.tran = out(["lsblk", "-dno", "TRAN", self.dev]).strip().lower()
+        if self.tran == "usb":
+            info("target %s is a USB device (removable path \\EFI\\BOOT\\BOOT*.EFI boots on any UEFI firmware)" % self.dev)
 
         self.refuse_if_on_target("/", "the running root filesystem")
         self.refuse_if_on_target("/usr", "the running system's /usr")
@@ -645,6 +649,7 @@ class Flasher:
                 die("missing tool: cpio (apt install cpio)")
 
         self.collect_extras()
+        self.check_capacity()
         self.check_kernel_boot()
         self.stable_read_check()
         self.verify_checksums()
@@ -673,11 +678,34 @@ class Flasher:
             if rootfs_bytes >= 4 * 1024 ** 3:
                 die("cpio.gz is >= 4 GiB, too big for FAT32. Rebuild smaller (FIRMWARE_MODE=gpunic, SLIM_TOOLS=1) or use MODE disk")
 
+    def check_capacity(self):
+        """Refuse a target disk that cannot possibly hold the image (small USB sticks) BEFORE it is wiped."""
+        try:
+            dev_bytes = int(out(["lsblk", "-bdno", "SIZE", self.dev]).strip() or 0)
+        except ValueError:
+            return
+        if not dev_bytes:
+            return
+        comp = os.path.getsize(self.rootfs)
+        need_min = (comp * 6) // 5 + self.esp_mib * 1024 * 1024        # even the compressed image plus ESP does not fit
+        if self.mode == "disk" and dev_bytes < need_min:
+            die("%s is only %d MiB; the image alone is %d MiB (compressed) plus a %d MiB ESP. Use a larger disk. Nothing was written."
+                % (self.dev, dev_bytes >> 20, comp >> 20, self.esp_mib))
+        if self.mode == "disk" and dev_bytes < comp * 3 + self.esp_mib * 1024 * 1024:
+            info("WARNING: %s is %d MiB; a %d MiB compressed image usually unpacks to 2-3x that size - it may not fit"
+                 % (self.dev, dev_bytes >> 20, comp >> 20))
+
     def check_kernel_boot(self):
         """Disk install with a payload kernel: can it boot WITHOUT an initrd? (squashfs + vmlinuz only)"""
         if self.mode != "disk" or not self.kernel:
             return
-        need = {"BLK_DEV_NVME": "NVMe driver", "EXT4_FS": "ext4", "EFI_PARTITION": "GPT partitions"}
+        need = {"EXT4_FS": "ext4", "EFI_PARTITION": "GPT partitions"}
+        any_of = []                                      # (names, label): at least one must be =y
+        if self.tran == "usb":
+            need["BLK_DEV_SD"] = "SCSI disk"
+            any_of += [(("USB_STORAGE", "USB_UAS"), "USB mass storage"), (("USB_XHCI_HCD", "USB_EHCI_HCD"), "USB host controller")]
+        elif self.tran in ("", "nvme"):
+            need["BLK_DEV_NVME"] = "NVMe driver"
         cfg = kernel_config(self.kernel)
         if cfg is None:
             if not self.initrd:
@@ -685,10 +713,11 @@ class Flasher:
                      "and GPT support are built in. If the first boot stops at 'unable to mount root', add an initrd.")
             return
         missing = [n for k, n in need.items() if cfg.get("CONFIG_" + k) != "y"]
+        missing += [label for names, label in any_of if not any(cfg.get("CONFIG_" + k) == "y" for k in names)]
         if not missing:
-            info("kernel check: NVMe, ext4 and GPT are built in - this kernel boots without an initrd")
+            info("kernel check: the disk driver for %s, ext4 and GPT are built in - this kernel boots without an initrd" % (self.tran.upper() or "NVMe"))
         elif not self.initrd:
-            die("%s has %s as modules or disabled, so it cannot mount the NVMe root without an initrd. "
+            die("%s has %s as modules or disabled, so it cannot mount the root disk without an initrd. "
                 "Add an initrd to the payload (or use a kernel with these built in). Nothing was written."
                 % (os.path.basename(self.kernel), ", ".join(missing)))
         else:
@@ -1290,6 +1319,8 @@ class Flasher:
         # root=PARTUUID works with or without an initramfs. update-grub on the
         # target regenerates this later and keeps the serial console via
         # /etc/default/grub.d/*.cfg
+        if (self.tran == "usb" or not in_initrd) and "rootwait" not in (self.extra_cmdline or ""):
+            cmd_extra += " rootwait"           # USB / SCSI disks appear after the kernel starts looking for root
         cmdline = "%s %s%s" % (self.console_args, self.extra_cmdline, cmd_extra)
         if not self.dry:
             os.makedirs(os.path.join(ROOT_MNT, "boot/grub"), exist_ok=True)
