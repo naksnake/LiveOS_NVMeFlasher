@@ -164,9 +164,9 @@ The Options step starts with the arguments from `payload/<rootfs folder>/cmdline
 
 The backend always adds its own part, shown in the preview and not removable so the result still boots: for RAM mode `rw init_on_alloc=0 rdinit=/init`, and `console=tty1 console=<serial port>`. The serial port defaults to `ttyS0,115200` on x86_64 and `ttyAMA0,115200` on arm64; change it in the Serial console field.
 
-### Boot from a chosen NVMe (forced reboot)
+### Boot from a chosen NVMe / USB disk (forced reboot)
 
-Choose "Boot from an NVMe disk now (forced reboot)" and then a disk. There is no further question:
+Choose "Boot from an NVMe / USB disk now (forced reboot)" and then a disk. There is no further question:
 
 1. The tool finds the disk's EFI system partition and GRUB loader.
 2. If the firmware has no boot entry for it, it creates one with `efibootmgr -c` and restores the original BootOrder, so the permanent order is unchanged.
@@ -256,6 +256,8 @@ A `.squashfs` can be chosen like a `.tar.gz` / `.cpio.gz`; put it in the same pa
 
 The disk list shows **NVMe and USB disks** (each row has its transport: `NVMe`, `USB`); `a` / the "Show all" box adds SATA, SAS and MMC. `r` rescans, so a stick plugged in after boot appears. The result is the same as on an NVMe: GPT, ESP + ext4, GRUB on the removable path `\EFI\BOOT\BOOT*.EFI`, so the stick boots on any UEFI machine.
 
+- **Only physical USB devices are listed.** Virtual media (BMC / KVM virtual CD, floppy and disk from AMI, Avocent/Dell iDRAC, HPE iLO, Linux USB gadgets, QEMU / VMware / VirtualBox USB disks) is recognised by its USB vendor id and its vendor / model / product text ("virtual", "gadget", "File-Stor", ...) and left out. "Show all disks" still lists it, marked `vUSB`. Set `NVME_ALLOW_VIRTUAL_USB=1` to switch the filter off (for example to test USB flashing in a VM).
+- **"Boot once from an NVMe / USB disk"** (after flashing and in the power menu) lists the same disks, NVMe and physical USB, never the boot medium. It sets a one-time UEFI `BootNext` entry and forces a reboot, as before; the firmware entry is labelled `NVMe <dev>` or `USB <dev>`.
 - **The boot medium is never offered:** the disk behind `/cdrom` is marked "LIVE MEDIUM", and so is any disk with a partition labelled `Ventoy` or `VTOYEFI`.
 - **Unattended mode (`nvmeflash.auto=1`) still picks only a single NVMe disk;** to flash a USB stick unattended, name it: `nvmeflash.device=/dev/sdX`.
 - **Capacity is checked before the wipe:** a disk smaller than the compressed image + ESP is refused; one smaller than ~3x the image gets a warning (the unpacked tree is usually 2-3x bigger).

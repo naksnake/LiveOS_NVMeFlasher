@@ -101,11 +101,13 @@ class Disk:
         self.path = node.get("path") or "/dev/" + self.name
         self.size = int(node.get("size") or 0)
         self.model = (node.get("model") or "").strip()
+        self.vendor = (node.get("vendor") or "").strip()
         self.serial = (node.get("serial") or "").strip()
         self.tran = (node.get("tran") or "").strip()
         self.removable = str(node.get("rm")).lower() in ("1", "true")
         self.children = node.get("children") or []
         self.live_medium = False
+        self.virtual = False                  # virtual USB media (BMC / KVM / VM): set by list_disks()
 
     def mountpoints(self):
         found = []
@@ -161,6 +163,8 @@ class Disk:
         """Short transport label for the menus: NVMe / USB / SATA / ..."""
         if self.is_nvme():
             return "NVMe"
+        if self.virtual:
+            return "vUSB"
         return {"usb": "USB", "sata": "SATA", "ata": "SATA", "sas": "SAS", "mmc": "MMC"}.get(self.tran, (self.tran or "disk").upper()[:5])
 
     def has_label(self, *labels):
@@ -206,21 +210,61 @@ def live_medium_disks():
     return result
 
 
+# Virtual USB media: BMC / KVM virtual CD, floppy and disk (AMI, Avocent/Dell, iLO ...), Linux USB gadgets and
+# hypervisor emulations. They are not physical devices and must never be offered as flash or boot targets.
+VIRTUAL_USB_WORDS = ("virtual", "gadget", "file-stor", "idrac", "ilo", "bmc", "ipmi", "kvm", "qemu", "vmware", "vbox", "virtualbox")
+VIRTUAL_USB_VIDS = ("046b", "0624", "1d6b", "46f4", "0e0f", "80ee")   # AMI, Avocent, Linux gadget, QEMU, VMware, VirtualBox
+
+
+def usb_ids(name, sysfs="/sys/class/block"):
+    """(vendor id, product id, manufacturer, product) of the USB device behind a block device, or None."""
+    try:
+        p = os.path.realpath(os.path.join(sysfs, name))
+    except OSError:
+        return None
+    for _ in range(12):
+        if os.path.isfile(os.path.join(p, "idVendor")):
+            def rd(f):
+                try:
+                    return open(os.path.join(p, f), errors="replace").read().strip()
+                except OSError:
+                    return ""
+            return rd("idVendor").lower(), rd("idProduct").lower(), rd("manufacturer"), rd("product")
+        parent = os.path.dirname(p)
+        if parent == p or parent in ("/", "/sys"):
+            break
+        p = parent
+    return None
+
+
+def is_virtual_usb(disk, sysfs="/sys/class/block"):
+    """True for a USB disk that is really virtual media. NVME_ALLOW_VIRTUAL_USB=1 switches the filter off."""
+    if disk.tran != "usb" or os.environ.get("NVME_ALLOW_VIRTUAL_USB") == "1":
+        return False
+    ids = usb_ids(disk.name, sysfs)
+    text = " ".join([disk.model, disk.vendor] + list(ids[2:] if ids else [])).lower()
+    if any(w in text for w in VIRTUAL_USB_WORDS):
+        return True
+    return bool(ids and ids[0] in VIRTUAL_USB_VIDS)
+
+
 BOOT_STICK_LABELS = ("Ventoy", "VTOYEFI")       # a Ventoy stick is the machine's boot medium: never a flash target
 
 
 def list_disks(show_all=False, usb=True):
-    """NVMe and USB disks by default (usb=False: NVMe only); show_all adds SATA, SAS, MMC, ..."""
+    """NVMe and PHYSICAL USB disks by default (usb=False: NVMe only; virtual USB media is always left out);
+    show_all adds SATA, SAS, MMC, ... and the virtual USB media (kind vUSB)."""
     text = run_out(["lsblk", "-J", "-b", "-o",
-                    "NAME,PATH,SIZE,MODEL,SERIAL,TRAN,TYPE,RM,RO,FSTYPE,LABEL,MOUNTPOINTS"])
+                    "NAME,PATH,SIZE,MODEL,VENDOR,SERIAL,TRAN,TYPE,RM,RO,FSTYPE,LABEL,MOUNTPOINTS"])
     if not text:                                        # old util-linux without MOUNTPOINTS
         text = run_out(["lsblk", "-J", "-b", "-o",
-                        "NAME,PATH,SIZE,MODEL,SERIAL,TRAN,TYPE,RM,RO,FSTYPE,LABEL,MOUNTPOINT"])
+                        "NAME,PATH,SIZE,MODEL,VENDOR,SERIAL,TRAN,TYPE,RM,RO,FSTYPE,LABEL,MOUNTPOINT"])
     disks = parse_lsblk(text)
     busy = live_medium_disks()
     for d in disks:
         d.live_medium = os.path.realpath(d.path) in busy or d.has_label(*BOOT_STICK_LABELS)
-    return [d for d in disks if show_all or d.is_nvme() or (usb and d.is_usb())]
+        d.virtual = is_virtual_usb(d)
+    return [d for d in disks if show_all or d.is_nvme() or (usb and d.is_usb() and not d.virtual)]
 
 
 DATA_FSTYPES = ("iso9660", "udf", "vfat", "exfat", "ext4", "ext3", "ext2", "ntfs", "ntfs3", "fuseblk", "btrfs", "xfs")

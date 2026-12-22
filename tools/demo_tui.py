@@ -127,9 +127,9 @@ def main():
             return 0
         u.UI.run_apt = fake_apt
         if args.boot_fails:
-            nvme_boot.boot_from = lambda disk, arch: (False, ["%s has no EFI system partition. Partitions found: %sp1 ext4, %sp2 no filesystem. A flashed disk has a FAT partition 1." % (disk, os.path.basename(disk), os.path.basename(disk))])
+            nvme_boot.boot_from = lambda disk, arch, **kw: (False, ["%s has no EFI system partition. Partitions found: %sp1 ext4, %sp2 no filesystem. A flashed disk has a FAT partition 1." % (disk, os.path.basename(disk), os.path.basename(disk))])
         else:
-          nvme_boot.boot_from = lambda disk, arch: (True, [
+          nvme_boot.boot_from = lambda disk, arch, **kw: (True, [
             "ESP %sp1, loader \\EFI\\ubuntu-gb300\\grubaa64.efi" % disk,
             "created firmware entry Boot0005 (NVMe %s); permanent BootOrder unchanged" % os.path.basename(disk),
             "BootNext = Boot0005 - the next reboot starts from %s" % disk,

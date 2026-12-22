@@ -2,7 +2,7 @@
 """
 flash_ui.py - full-screen text UI for the NVMe flasher (curses, ASCII only, 80x24 minimum).
 
-  1 Disks    SPACE selects one or more NVMe disks (live medium cannot be selected)
+  1 Disks    SPACE selects one or more NVMe / USB disks (live medium cannot be selected)
   2 Rootfs   pick *.cpio.gz / *.tar.gz / *.squashfs (+ vmlinuz and initrd)
   3 Kernel   pick vmlinuz
   4 Options  mode, boot entry name, serial console, extra kernel arguments (default editable)
@@ -760,7 +760,7 @@ class UI:
         while True:
             items = []
             if ok and not dry:
-                items.append(("boot", "Boot from an NVMe disk now (forced reboot)..."))
+                items.append(("boot", "Boot from an NVMe / USB disk now (forced reboot)..."))
             items += [("reboot", "Reboot"), ("poweroff", "Shut down"), ("again", "Back to the start (flash more)"), ("shell", "Shell")]
             self.frame(5, "%s: %d OK, %d failed" % ("Dry run" if dry else "Finished", len(ok), len(st.results) - len(ok)),
                        "UP/DOWN  ENTER choose")
@@ -776,7 +776,7 @@ class UI:
                         y += 1
             y = min(y + 1, h - 3 - len(items) - 2)
             if ok and not dry:
-                self.put(y, 2, "Remove the boot medium, or choose 'Boot from an NVMe disk now' below.", self.A_WARN)
+                self.put(y, 2, "Remove the boot medium, or choose 'Boot from an NVMe / USB disk now' below.", self.A_WARN)
             for i, (_, text) in enumerate(items):
                 self.put(y + 2 + i, 4, ("> " if i == cursor else "  ") + text, self.A_SEL if i == cursor else 0)
             self.scr.refresh()
@@ -813,7 +813,7 @@ class UI:
 
     def power_menu(self, flashed):
         cursor = 0
-        items = [("boot", "Boot once from an NVMe disk..."), ("reboot", "Reboot"), ("poweroff", "Shut down"),
+        items = [("boot", "Boot once from an NVMe / USB disk..."), ("reboot", "Reboot"), ("poweroff", "Shut down"),
                  ("shell", "Shell"), ("back", "Back to disk selection")]
         while True:
             self.frame(0, "Boot / power", "UP/DOWN  ENTER choose  ESC back")
@@ -839,10 +839,10 @@ class UI:
         rows = []
         for d in disks:
             flag = "  [just flashed]" if d.path in ok_paths else ""
-            rows.append(("%-14s %9s  %s%s" % (d.path, core.human(d.size), d.model[:28], flag), d.summary()))
+            rows.append(("%-14s %9s  %-5s %s%s" % (d.path, core.human(d.size), d.kind(), d.model[:24], flag), d.summary()))
         cur = next((i for i, d in enumerate(disks) if d.path in ok_paths), 0)
         while True:
-            act, cur = self.choose_list(0, "Boot from which NVMe disk?  ENTER = set one-time boot entry and reboot NOW",
+            act, cur = self.choose_list(0, "Boot from which disk (NVMe / USB)?  ENTER = set one-time boot entry and reboot NOW",
                                         "ENTER boot from this disk (forced reboot)  ESC back", rows, cur)
             if act == "back":
                 return
@@ -855,7 +855,7 @@ class UI:
         self.frame(0, "Preparing boot from %s" % d.path, "")
         self.put(4, 2, "Working...")
         self.scr.refresh()
-        ok, msgs = nvme_boot.boot_from(d.path, plain.HOST_ARCH)
+        ok, msgs = nvme_boot.boot_from(d.path, plain.HOST_ARCH, kind=d.kind())
         w = self.size()[1]
         if not ok:
             self.frame(0, "Cannot boot from %s" % d.path, "any key")
