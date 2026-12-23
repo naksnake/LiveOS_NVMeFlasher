@@ -183,9 +183,9 @@ def pick_disk():
     while True:
         disks = core.list_disks(show_all)
         out("")
-        out("Target disks (%s):" % ("ALL disks" if show_all else "NVMe only"))
+        out("Target disks (%s):" % ("ALL disks" if show_all else "NVMe + USB"))
         for i, d in enumerate(disks, 1):
-            out("  %2d) %-14s %9s  %-26s S/N %s" % (i, d.path, core.human(d.size), d.model[:26], d.serial[:20]))
+            out("  %2d) %-14s %9s  %-5s %-24s S/N %s" % (i, d.path, core.human(d.size), d.kind(), d.model[:24], d.serial[:20]))
             if d.live_medium:
                 note = "LIVE MEDIUM - this is the boot device, cannot be selected"
             elif d.mountpoints():
@@ -196,7 +196,7 @@ def pick_disk():
         if not disks:
             out("  (none found)")
         usable = [d for d in disks if not d.live_medium]
-        v = ask("Number, a = toggle all/NVMe, r = refresh, q = back", "1" if len(usable) == 1 else "")
+        v = ask("Number, a = toggle all/NVMe+USB, r = refresh, q = back", "1" if len(usable) == 1 else "")
         if v.lower() == "q":
             return None
         if v.lower() == "a":
@@ -299,7 +299,7 @@ def auto_flash(cfg):
     out("")
     out("*** nvmeflash.auto=1: unattended mode ***")
     rootfs, kernels = scan()
-    disks = [d for d in core.list_disks(False) if not d.live_medium]
+    disks = [d for d in core.list_disks(False, usb=False) if not d.live_medium]   # auto = NVMe only; a USB target must be named
     dev = cfg.get("device", "auto")
     if dev == "auto":
         if len(disks) != 1:

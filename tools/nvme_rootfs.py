@@ -314,6 +314,28 @@ def elf_arch(path):
     return {0x3E: "x86_64", 0xB7: "arm64"}.get(int.from_bytes(head[18:20], "little"))
 
 
+EXTRA_DIRNAME = "extra"
+EXTRA_SUFFIXES = (".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tar")
+EXTRA_DEST = "root"                     # extracted into /root of the installed system; the originals are kept there too
+
+
+def find_extra_archives(*dirs):
+    """Archives in <dir>/extra/ for the directories given (payload folder of the rootfs / kernel)."""
+    found, seen = [], set()
+    for d in dirs:
+        if not d:
+            continue
+        sub = os.path.join(d, EXTRA_DIRNAME)
+        if not os.path.isdir(sub):
+            continue
+        for n in sorted(os.listdir(sub)):
+            p = os.path.join(sub, n)
+            if n.endswith(EXTRA_SUFFIXES) and os.path.isfile(p) and os.path.realpath(p) not in seen:
+                seen.add(os.path.realpath(p))
+                found.append(p)
+    return found
+
+
 def _unpack_any(blob):
     """Decompress a kernel payload (gzip / xz / bzip2 / lzma / zstd); None when unknown or broken."""
     import zlib, lzma, bz2
@@ -398,6 +420,7 @@ class Flasher:
         self.dry = bool(cfg["DRY_RUN"])
         self.dev = cfg["DEVICE"]
         self.dev_real = os.path.realpath(self.dev)
+        self.tran = ""                                   # lsblk TRAN of the target: nvme / usb / sata ...
         self.mode = cfg["MODE"]
         self.boot_name = cfg["BOOT_NAME"]
         self.arch_cfg = cfg["ARCH"] or "auto"
@@ -509,7 +532,10 @@ class Flasher:
             die("Block device not found: %s" % self.dev)
         dev_type = out(["lsblk", "-dno", "TYPE", self.dev]).strip()
         if dev_type not in ("disk", "loop"):
-            die("%s is not a whole disk (type: %s). Use /dev/nvmeXn1, not a partition." % (self.dev, dev_type or "unknown"))
+            die("%s is not a whole disk (type: %s). Use /dev/nvmeXn1 or /dev/sdX, not a partition." % (self.dev, dev_type or "unknown"))
+        self.tran = out(["lsblk", "-dno", "TRAN", self.dev]).strip().lower()
+        if self.tran == "usb":
+            info("target %s is a USB device (removable path \\EFI\\BOOT\\BOOT*.EFI boots on any UEFI firmware)" % self.dev)
 
         self.refuse_if_on_target("/", "the running root filesystem")
         self.refuse_if_on_target("/usr", "the running system's /usr")
@@ -622,6 +648,8 @@ class Flasher:
             else:
                 die("missing tool: cpio (apt install cpio)")
 
+        self.collect_extras()
+        self.check_capacity()
         self.check_kernel_boot()
         self.stable_read_check()
         self.verify_checksums()
@@ -650,11 +678,34 @@ class Flasher:
             if rootfs_bytes >= 4 * 1024 ** 3:
                 die("cpio.gz is >= 4 GiB, too big for FAT32. Rebuild smaller (FIRMWARE_MODE=gpunic, SLIM_TOOLS=1) or use MODE disk")
 
+    def check_capacity(self):
+        """Refuse a target disk that cannot possibly hold the image (small USB sticks) BEFORE it is wiped."""
+        try:
+            dev_bytes = int(out(["lsblk", "-bdno", "SIZE", self.dev]).strip() or 0)
+        except ValueError:
+            return
+        if not dev_bytes:
+            return
+        comp = os.path.getsize(self.rootfs)
+        need_min = (comp * 6) // 5 + self.esp_mib * 1024 * 1024        # even the compressed image plus ESP does not fit
+        if self.mode == "disk" and dev_bytes < need_min:
+            die("%s is only %d MiB; the image alone is %d MiB (compressed) plus a %d MiB ESP. Use a larger disk. Nothing was written."
+                % (self.dev, dev_bytes >> 20, comp >> 20, self.esp_mib))
+        if self.mode == "disk" and dev_bytes < comp * 3 + self.esp_mib * 1024 * 1024:
+            info("WARNING: %s is %d MiB; a %d MiB compressed image usually unpacks to 2-3x that size - it may not fit"
+                 % (self.dev, dev_bytes >> 20, comp >> 20))
+
     def check_kernel_boot(self):
         """Disk install with a payload kernel: can it boot WITHOUT an initrd? (squashfs + vmlinuz only)"""
         if self.mode != "disk" or not self.kernel:
             return
-        need = {"BLK_DEV_NVME": "NVMe driver", "EXT4_FS": "ext4", "EFI_PARTITION": "GPT partitions"}
+        need = {"EXT4_FS": "ext4", "EFI_PARTITION": "GPT partitions"}
+        any_of = []                                      # (names, label): at least one must be =y
+        if self.tran == "usb":
+            need["BLK_DEV_SD"] = "SCSI disk"
+            any_of += [(("USB_STORAGE", "USB_UAS"), "USB mass storage"), (("USB_XHCI_HCD", "USB_EHCI_HCD"), "USB host controller")]
+        elif self.tran in ("", "nvme"):
+            need["BLK_DEV_NVME"] = "NVMe driver"
         cfg = kernel_config(self.kernel)
         if cfg is None:
             if not self.initrd:
@@ -662,14 +713,59 @@ class Flasher:
                      "and GPT support are built in. If the first boot stops at 'unable to mount root', add an initrd.")
             return
         missing = [n for k, n in need.items() if cfg.get("CONFIG_" + k) != "y"]
+        missing += [label for names, label in any_of if not any(cfg.get("CONFIG_" + k) == "y" for k in names)]
         if not missing:
-            info("kernel check: NVMe, ext4 and GPT are built in - this kernel boots without an initrd")
+            info("kernel check: the disk driver for %s, ext4 and GPT are built in - this kernel boots without an initrd" % (self.tran.upper() or "NVMe"))
         elif not self.initrd:
-            die("%s has %s as modules or disabled, so it cannot mount the NVMe root without an initrd. "
+            die("%s has %s as modules or disabled, so it cannot mount the root disk without an initrd. "
                 "Add an initrd to the payload (or use a kernel with these built in). Nothing was written."
                 % (os.path.basename(self.kernel), ", ".join(missing)))
         else:
             info("kernel check: %s are modules - the initrd is required" % ", ".join(missing))
+
+    def collect_extras(self):
+        """payload/extra/*.tar.gz -> unpacked into /root of the installed system (Disk install only)."""
+        self.extras = find_extra_archives(os.path.dirname(self.rootfs_name), os.path.dirname(self.rootfs),
+                                          os.path.dirname(self.kernel) if self.kernel else "")
+        if not self.extras:
+            return
+        if self.mode != "disk":
+            info("NOTE: %d archive(s) in payload/%s are only installed by a Disk install; ignored in %s mode"
+                 % (len(self.extras), EXTRA_DIRNAME, self.mode))
+            self.extras = []
+            return
+        for p in self.extras:                                   # a broken archive must stop the run BEFORE the wipe
+            cp = subprocess.run(["tar", "-tf", p], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, text=True)
+            if cp.returncode != 0:
+                die("extra archive %s is not a readable tar archive (%s). Nothing was written."
+                    % (os.path.basename(p), (cp.stderr.strip().splitlines() or ["?"])[-1]))
+            self.refuse_if_on_target(os.path.dirname(os.path.realpath(p)), "an extra archive")
+        info("extras: %s -> /%s (originals kept there too)"
+             % (", ".join(os.path.basename(p) for p in self.extras), EXTRA_DEST))
+
+    def install_extras(self):
+        """Copy each extra archive to /root and unpack it into /root (ownership root, modes kept)."""
+        if not getattr(self, "extras", None):
+            return
+        log("Installing %d extra archive(s) into /%s" % (len(self.extras), EXTRA_DEST))
+        dest = os.path.join(ROOT_MNT, EXTRA_DEST)
+        if self.dry:
+            for p in self.extras:
+                info("[dry-run] copy %s -> /%s/ and tar -xf into /%s" % (os.path.basename(p), EXTRA_DEST, EXTRA_DEST))
+            return
+        fresh = not os.path.isdir(dest)
+        os.makedirs(dest, exist_ok=True)
+        if fresh:
+            os.chmod(dest, 0o700)
+        for p in self.extras:
+            name = os.path.basename(p)
+            shutil.copy2(p, os.path.join(dest, name))
+            rc = subprocess.call(["tar", "-xf", p, "-C", dest, "--no-same-owner", "--no-overwrite-dir", "-p"], stdin=subprocess.DEVNULL)
+            if rc != 0:
+                die("unpacking extra archive %s into /%s failed (tar exit %d)" % (name, EXTRA_DEST, rc))
+            info("installed %s" % name)
+        os.sync()
 
     def stable_read_check(self):
         """Read the head and tail of every input twice (page cache dropped in between). Different bytes for the
@@ -717,12 +813,15 @@ class Flasher:
         then healed, while a file that is really damaged still stops the run with nothing written."""
         import hashlib
         missing = []
-        for path in [self.rootfs, self.kernel, self.initrd]:
+        for path in [self.rootfs, self.kernel, self.initrd] + list(getattr(self, "extras", None) or []):
             if not path or not os.path.isfile(path):
                 continue
             d, name = os.path.split(os.path.realpath(path))
             want = None
-            for cand in (os.path.join(d, name + ".sha256"), os.path.join(d, "SHA256SUMS"), os.path.join(d, "sha256sums.txt")):
+            cands = [os.path.join(d, name + ".sha256"), os.path.join(d, "SHA256SUMS"), os.path.join(d, "sha256sums.txt")]
+            if os.path.basename(d) == EXTRA_DIRNAME:
+                cands.append(os.path.join(os.path.dirname(d), "SHA256SUMS"))
+            for cand in cands:
                 try:
                     for line in open(cand, errors="replace"):
                         parts = line.split()
@@ -873,7 +972,7 @@ class Flasher:
                     if raw2 != raw:
                         info("the same bytes read twice DIFFER: %s vs %s" % (raw.hex(), raw2.hex()))
                         die("%s: the boot medium returns unstable data (USB stick / port / cable). Try another stick "
-                            "or port, or keep the payload on a separate reliable partition. Nothing was written."
+                            "or port, or re-write the USB stick. Nothing was written."
                             % self.rootfs_name)
                     info("xattr table bytes read here  : %s" % raw.hex())
                     info("last 64 bytes of the file    : %s" % tail.hex())
@@ -946,6 +1045,8 @@ class Flasher:
         if self.mode == "disk" and self.rootfs_type == "cpio":
             print(" NOTE           : cpio carries no xattrs/ACLs/file capabilities (setcap);")
             print("                  for a disk install rootfs.tar.gz is the better input.")
+        if getattr(self, "extras", None):
+            print(" Extra archives : %s  -> /%s" % (", ".join(os.path.basename(p) for p in self.extras), EXTRA_DEST))
         print(" Kernel         : %s" % (self.kernel or "(from archive /boot)"))
         print(" Initrd         : %s" % (self.initrd or "(from archive /boot)"))
         print(" Console        : %s" % self.console_args)
@@ -1137,6 +1238,7 @@ class Flasher:
             sh(["mkdir", "-p", os.path.join(ROOT_MNT, d)], dry=self.dry)
         if not self.dry:
             os.chmod(os.path.join(ROOT_MNT, "tmp"), 0o1777)
+        self.install_extras()
 
         log("Mounting ESP at /boot/efi")
         sh(["mount", self.p1, os.path.join(ROOT_MNT, "boot/efi")], dry=self.dry)
@@ -1217,6 +1319,8 @@ class Flasher:
         # root=PARTUUID works with or without an initramfs. update-grub on the
         # target regenerates this later and keeps the serial console via
         # /etc/default/grub.d/*.cfg
+        if (self.tran == "usb" or not in_initrd) and "rootwait" not in (self.extra_cmdline or ""):
+            cmd_extra += " rootwait"           # USB / SCSI disks appear after the kernel starts looking for root
         cmdline = "%s %s%s" % (self.console_args, self.extra_cmdline, cmd_extra)
         if not self.dry:
             os.makedirs(os.path.join(ROOT_MNT, "boot/grub"), exist_ok=True)

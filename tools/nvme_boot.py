@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-nvme_boot.py - boot ONCE from a chosen (freshly flashed) NVMe disk.  UEFI only.
+nvme_boot.py - boot ONCE from a chosen (freshly flashed) NVMe or USB disk.  UEFI only.
 
 How: find the disk's ESP, find the GRUB loader in it, make sure a firmware boot entry for that ESP
 exists (efibootmgr -c if not, without changing the permanent BootOrder), then set BootNext.
@@ -153,7 +153,7 @@ def find_esp(disk, runner=run):
 
 
 # ----------------------------------------------------------------------------
-def boot_from(disk, arch, runner=run, mount_runner=None, efi_dir="/sys/firmware/efi", sysfs="/sys/class/block", exists=os.path.exists):
+def boot_from(disk, arch, runner=run, mount_runner=None, efi_dir="/sys/firmware/efi", sysfs="/sys/class/block", exists=os.path.exists, kind="NVMe"):
     """Prepare a one-time boot from `disk`. Returns (ok, [message lines]). The caller reboots."""
     msgs = []
     if not os.path.isdir(efi_dir):
@@ -186,7 +186,7 @@ def boot_from(disk, arch, runner=run, mount_runner=None, efi_dir="/sys/firmware/
     if num:
         msgs.append("using existing firmware entry Boot%s" % num)
     else:
-        label = "NVMe %s" % os.path.basename(disk)
+        label = "%s %s" % (kind, os.path.basename(disk))
         r = runner(["efibootmgr", "-c", "-d", disk, "-p", str(esp["partnum"]), "-L", label, "-l", loader])
         if r.returncode != 0:
             return False, ["efibootmgr -c failed: %s" % _err(r)[-200:]]

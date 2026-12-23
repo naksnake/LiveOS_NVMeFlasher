@@ -164,9 +164,9 @@ The Options step starts with the arguments from `payload/<rootfs folder>/cmdline
 
 The backend always adds its own part, shown in the preview and not removable so the result still boots: for RAM mode `rw init_on_alloc=0 rdinit=/init`, and `console=tty1 console=<serial port>`. The serial port defaults to `ttyS0,115200` on x86_64 and `ttyAMA0,115200` on arm64; change it in the Serial console field.
 
-### Boot from a chosen NVMe (forced reboot)
+### Boot from a chosen NVMe / USB disk (forced reboot)
 
-Choose "Boot from an NVMe disk now (forced reboot)" and then a disk. There is no further question:
+Choose "Boot from an NVMe / USB disk now (forced reboot)" and then a disk. There is no further question:
 
 1. The tool finds the disk's EFI system partition and GRUB loader.
 2. If the firmware has no boot entry for it, it creates one with `efibootmgr -c` and restores the original BootOrder, so the permanent order is unchanged.
@@ -252,6 +252,36 @@ A `.squashfs` can be chosen like a `.tar.gz` / `.cpio.gz`; put it in the same pa
 4. **Boot a VM (UEFI) with a virtual NVMe first**, flash, and boot the result once.
 5. **Flash.** Before the disk is wiped: checksums, squashfs superblock/xattr table, tool presence, free space. After flashing: EFI loader, `grub.cfg`, every kernel/initrd it references, the new root UUID in `/etc/fstab` are checked and a missing piece makes the run fail instead of producing an unbootable disk.
 
+## USB devices as the target
+
+The disk list shows **NVMe and USB disks** (each row has its transport: `NVMe`, `USB`); `a` / the "Show all" box adds SATA, SAS and MMC. `r` rescans, so a stick plugged in after boot appears. The result is the same as on an NVMe: GPT, ESP + ext4, GRUB on the removable path `\EFI\BOOT\BOOT*.EFI`, so the stick boots on any UEFI machine.
+
+- **Only physical USB devices are listed.** Virtual media (BMC / KVM virtual CD, floppy and disk from AMI, Avocent/Dell iDRAC, HPE iLO, Linux USB gadgets, QEMU / VMware / VirtualBox USB disks) is recognised by its USB vendor id and its vendor / model / product text ("virtual", "gadget", "File-Stor", ...) and left out. "Show all disks" still lists it, marked `vUSB`. Set `NVME_ALLOW_VIRTUAL_USB=1` to switch the filter off (for example to test USB flashing in a VM).
+- **"Boot once from an NVMe / USB disk"** (after flashing and in the power menu) lists the same disks, NVMe and physical USB, never the boot medium. It sets a one-time UEFI `BootNext` entry and forces a reboot, as before; the firmware entry is labelled `NVMe <dev>` or `USB <dev>`.
+- **The boot medium is never offered:** the disk behind `/cdrom` is marked "LIVE MEDIUM", and so is any disk with a partition labelled `Ventoy` or `VTOYEFI`.
+- **Unattended mode (`nvmeflash.auto=1`) still picks only a single NVMe disk;** to flash a USB stick unattended, name it: `nvmeflash.device=/dev/sdX`.
+- **Capacity is checked before the wipe:** a disk smaller than the compressed image + ESP is refused; one smaller than ~3x the image gets a warning (the unpacked tree is usually 2-3x bigger).
+- **Kernel-only (no initrd) on USB** needs the USB driver built in (`BLK_DEV_SD`, `USB_STORAGE` or `USB_UAS`, `USB_XHCI_HCD` or `USB_EHCI_HCD`); the kernel check reports it before anything is written. `rootwait` is added to the kernel line for USB targets and for kernel-only boots, because those disks appear after the kernel has started looking for root.
+- Flash only a stick you can afford to erase: the whole device is wiped, exactly like an NVMe.
+
+## Extra files for /root (`payload/extra/`)
+
+Any `*.tar.gz` (also `.tgz`, `.tar.xz`, `.tar.bz2`, `.tar.zst`, `.tar`) in the `extra/` sub-folder of the payload is installed by a **Disk install** automatically, no selection needed:
+
+```
+payload/
+  filesystem.squashfs
+  vmlinuz
+  extra/
+    file.xxx.tar.gz      ->  unpacked into /root/   (files owned by root, modes kept)
+                             and the original kept as /root/file.xxx.tar.gz
+```
+
+- A top-level folder inside the archive ends up as `/root/<folder>/`; archive paths are relative to `/root`.
+- The archives are checked before the disk is wiped (readable by `tar`, and against `/payload/SHA256SUMS`, which `make_iso.sh` also creates for them); a broken one stops the run with nothing written.
+- They are not offered as rootfs images, and RAM / Live modes ignore them (they say so in the log).
+- The step runs right after the rootfs is unpacked, so the archive wins over same-named files from the rootfs.
+
 ## Kernel only (squashfs + vmlinuz, no initrd)
 
 A Disk install does not need an initrd when the kernel has NVMe, ext4 and GPT support built in (`CONFIG_BLK_DEV_NVME=y`, `CONFIG_EXT4_FS=y`, `CONFIG_EFI_PARTITION=y`). The payload can then be just `filesystem.squashfs` + the kernel; on the initrd screen pick `none`. The flasher reads the build config embedded in the kernel (CONFIG_IKCONFIG) before anything is wiped and prints either "this kernel boots without an initrd" or, if those drivers are modules and no initrd was chosen, stops with nothing written. A kernel without an embedded config only gets a warning. A kernel-only install gets `root=PARTUUID=...` in `grub.cfg`, and `update-grub` is not run in the chroot, so the entry cannot be replaced by one with `root=UUID=` (which only an initrd can resolve). If the payload also has an initrd it is offered and used as before.
@@ -271,6 +301,52 @@ The payload (`filesystem.squashfs` or `rootfs.cpio.gz`, kernel, initrd) is alway
 ## Ventoy USB sticks
 
 Ventoy copies the ISO as an ordinary file onto its exFAT/NTFS partition and boots it from there, so there is no `dd` step to verify. Check the ISO file itself: compare its sha256 on another PC with the one of the build, or press `Ctrl+H` in the Ventoy boot menu to have Ventoy print the checksums. A 2.7 GB+ file copied to exFAT with a cheap stick, a fast-removal setting or an unsafe eject is the usual cause of a damaged tail (a squashfs keeps its xattr table in the last bytes).
+
+## Testing the built ISO in QEMU (UEFI + virtual NVMe)
+
+Host: Ubuntu with `sudo apt install qemu-system-x86 qemu-utils ovmf`. Use `-accel tcg` instead of `-accel kvm` when the host has no KVM (slow). On other firmware paths: `ls /usr/share/OVMF/`.
+
+```bash
+ISO=/path/to/your.iso
+mkdir -p ~/qemu-test && cd ~/qemu-test
+qemu-img create -f qcow2 nvme.qcow2 64G            # the virtual NVMe that will be flashed
+cp /usr/share/OVMF/OVMF_VARS_4M.fd vars.fd         # private UEFI variable store (older Ubuntu: OVMF_VARS.fd)
+CODE=/usr/share/OVMF/OVMF_CODE_4M.fd               # older Ubuntu: OVMF_CODE.fd
+```
+
+**Stage 1 - boot the ISO and flash.** The console arguments of the text entry include `ttyS0`, so the flasher also appears in your terminal (`-nographic`); drop `-nographic` and use `-display gtk` for a window.
+
+```bash
+qemu-system-x86_64 -machine q35 -accel kvm -cpu host -smp 4 -m 8G \
+  -drive if=pflash,format=raw,readonly=on,file=$CODE -drive if=pflash,format=raw,file=vars.fd \
+  -drive file="$ISO",media=cdrom,readonly=on \
+  -drive file=nvme.qcow2,if=none,id=nvm -device nvme,drive=nvm,serial=nvme0 \
+  -nic user -nographic
+```
+
+In the flasher: pick the 64 GB NVMe, the rootfs, the kernel and the initrd (or `none`), and let the countdown run. Check the log for `checksum OK`, `kernel check:`, `boot check OK`.
+
+**Stage 2 - boot ONLY the flashed NVMe** (no ISO; same `vars.fd`): this is the real proof that GRUB, the kernel, the root UUID and `/root/*.tar.gz` work.
+
+```bash
+qemu-system-x86_64 -machine q35 -accel kvm -cpu host -smp 4 -m 4G \
+  -drive if=pflash,format=raw,readonly=on,file=$CODE -drive if=pflash,format=raw,file=vars.fd \
+  -drive file=nvme.qcow2,if=none,id=nvm -device nvme,drive=nvm,serial=nvme0 \
+  -nic user -nographic
+```
+
+Inside the booted system: `findmnt /` (root is `/dev/nvme0n1p2`), `cat /etc/fstab` (new UUIDs), `ls -l /root` (the `payload/extra` archives and their contents), `blkid`, then `sudo reboot` and `sudo poweroff` (both must end the VM).
+
+**USB target.** Add a second virtual disk to Stage 1; QEMU's USB disk counts as *virtual*, so switch the filter off in the flasher's shell (menu entry "Shell"):
+
+```bash
+qemu-img create -f qcow2 usb.qcow2 64G
+#   add to the Stage 1 command:
+#   -device qemu-xhci -drive file=usb.qcow2,if=none,id=usb -device usb-storage,drive=usb,removable=on
+NVME_ALLOW_VIRTUAL_USB=1 python3 /usr/local/lib/nvme-flash/flash_ui.py        # inside the live shell
+```
+
+For Stage 2 boot the stick instead of the NVMe: replace the nvme lines with the `qemu-xhci` + `usb-storage` ones.
 
 ## "Works in QEMU, fails on the real machine"
 
