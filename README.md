@@ -302,6 +302,52 @@ The payload (`filesystem.squashfs` or `rootfs.cpio.gz`, kernel, initrd) is alway
 
 Ventoy copies the ISO as an ordinary file onto its exFAT/NTFS partition and boots it from there, so there is no `dd` step to verify. Check the ISO file itself: compare its sha256 on another PC with the one of the build, or press `Ctrl+H` in the Ventoy boot menu to have Ventoy print the checksums. A 2.7 GB+ file copied to exFAT with a cheap stick, a fast-removal setting or an unsafe eject is the usual cause of a damaged tail (a squashfs keeps its xattr table in the last bytes).
 
+## Testing the built ISO in QEMU (UEFI + virtual NVMe)
+
+Host: Ubuntu with `sudo apt install qemu-system-x86 qemu-utils ovmf`. Use `-accel tcg` instead of `-accel kvm` when the host has no KVM (slow). On other firmware paths: `ls /usr/share/OVMF/`.
+
+```bash
+ISO=/path/to/your.iso
+mkdir -p ~/qemu-test && cd ~/qemu-test
+qemu-img create -f qcow2 nvme.qcow2 64G            # the virtual NVMe that will be flashed
+cp /usr/share/OVMF/OVMF_VARS_4M.fd vars.fd         # private UEFI variable store (older Ubuntu: OVMF_VARS.fd)
+CODE=/usr/share/OVMF/OVMF_CODE_4M.fd               # older Ubuntu: OVMF_CODE.fd
+```
+
+**Stage 1 - boot the ISO and flash.** The console arguments of the text entry include `ttyS0`, so the flasher also appears in your terminal (`-nographic`); drop `-nographic` and use `-display gtk` for a window.
+
+```bash
+qemu-system-x86_64 -machine q35 -accel kvm -cpu host -smp 4 -m 8G \
+  -drive if=pflash,format=raw,readonly=on,file=$CODE -drive if=pflash,format=raw,file=vars.fd \
+  -drive file="$ISO",media=cdrom,readonly=on \
+  -drive file=nvme.qcow2,if=none,id=nvm -device nvme,drive=nvm,serial=nvme0 \
+  -nic user -nographic
+```
+
+In the flasher: pick the 64 GB NVMe, the rootfs, the kernel and the initrd (or `none`), and let the countdown run. Check the log for `checksum OK`, `kernel check:`, `boot check OK`.
+
+**Stage 2 - boot ONLY the flashed NVMe** (no ISO; same `vars.fd`): this is the real proof that GRUB, the kernel, the root UUID and `/root/*.tar.gz` work.
+
+```bash
+qemu-system-x86_64 -machine q35 -accel kvm -cpu host -smp 4 -m 4G \
+  -drive if=pflash,format=raw,readonly=on,file=$CODE -drive if=pflash,format=raw,file=vars.fd \
+  -drive file=nvme.qcow2,if=none,id=nvm -device nvme,drive=nvm,serial=nvme0 \
+  -nic user -nographic
+```
+
+Inside the booted system: `findmnt /` (root is `/dev/nvme0n1p2`), `cat /etc/fstab` (new UUIDs), `ls -l /root` (the `payload/extra` archives and their contents), `blkid`, then `sudo reboot` and `sudo poweroff` (both must end the VM).
+
+**USB target.** Add a second virtual disk to Stage 1; QEMU's USB disk counts as *virtual*, so switch the filter off in the flasher's shell (menu entry "Shell"):
+
+```bash
+qemu-img create -f qcow2 usb.qcow2 64G
+#   add to the Stage 1 command:
+#   -device qemu-xhci -drive file=usb.qcow2,if=none,id=usb -device usb-storage,drive=usb,removable=on
+NVME_ALLOW_VIRTUAL_USB=1 python3 /usr/local/lib/nvme-flash/flash_ui.py        # inside the live shell
+```
+
+For Stage 2 boot the stick instead of the NVMe: replace the nvme lines with the `qemu-xhci` + `usb-storage` ones.
+
 ## "Works in QEMU, fails on the real machine"
 
 QEMU reads the ISO file directly; a real machine reads it through the USB stick (and, with Ventoy, through its device-mapper view of the ISO file). If the same ISO gives a damaged squashfs only on hardware, the data is being corrupted on the way. Before the disk is wiped the flasher (1) reads the head/tail of every input twice with the page cache dropped and stops if the bytes differ, (2) prints kernel I/O / USB reset messages, (3) verifies `/payload/SHA256SUMS` (3 reads), and (4) checks the squashfs superblock and xattr table.
