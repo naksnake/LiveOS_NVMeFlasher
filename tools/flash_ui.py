@@ -431,6 +431,11 @@ class UI:
             hint = ("disk install (squashfs)" if p.endswith(core.SQUASH_SUFFIXES) else
                     "RAM boot (cpio.gz)" if p.endswith((".cpio.gz", ".gz.cpio")) else "disk install (tar.gz)")
             rows.append((label, hint))
+        if st.rootfs and not any(p == st.rootfs_path for p, _ in st.rootfs):
+            st.rootfs_path = st.rootfs[0][0]                # detected rootfs is selected by default
+            st.kernel_path = ""
+            st.initrd_path = ""
+            st.cmdline_touched = False
         cur = next((i for i, (p, _) in enumerate(st.rootfs) if p == st.rootfs_path), 0)
         marked = {cur} if st.rootfs and st.rootfs_path else set()
         while True:
