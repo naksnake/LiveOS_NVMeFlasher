@@ -75,13 +75,13 @@ def console_args(serial, arch):
         serial = ""
     elif "," not in serial:
         serial += ",115200"
-    vis = "loglevel=7 systemd.show_status=true earlycon" + (" earlyprintk=efi,keep" if arch == "x86_64" else "")
-    return "console=tty1" + (" console=%sn8" % serial if serial else "") + " " + vis
+    return "console=tty1" + (" console=%sn8" % serial if serial else "")
 
 
 def preview_cmdline(mode, serial, extra, arch, squash=False):
     cons = console_args(serial, arch)
-    extra = " ".join(t for t in (extra or "").split() if t not in ("quiet", "splash", "$vt_handoff"))   # the backend drops these
+    if "nomodeset" not in (extra or "").split() and not any(t.startswith("video=") for t in (extra or "").split()):
+        cons += " nomodeset"                    # the backend adds it against an 'out of range' screen
     if mode == "ram" and squash:
         return ("boot=casper|live|dracut + toram (auto-detected from the initrd) %s %s" % (cons, extra)).strip()
     if mode == "ram":

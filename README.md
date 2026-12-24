@@ -164,13 +164,9 @@ The Options step starts with the arguments from `payload/<rootfs folder>/cmdline
 
 The backend always adds its own part, shown in the preview and not removable so the result still boots: for RAM mode `rw init_on_alloc=0 rdinit=/init`, and `console=tty1 console=<serial port>`. The serial port defaults to `ttyS0,115200` on x86_64 and `ttyAMA0,115200` on arm64; change it in the Serial console field.
 
-### Keeping the boot visible
+### Screen "out of range" after the kernel starts
 
-A silent boot looks like a hang, so every mode adds `loglevel=7 systemd.show_status=true earlycon` (plus `earlyprintk=efi,keep` on x86_64) to the kernel line, and removes `quiet`, `splash` and `$vt_handoff` from the arguments, from `/etc/default/grub*` and, after `update-grub`, from the generated `grub.cfg` of a Disk install. The flasher log prints the final `kernel line:`. A Disk install also always adds `rootwait`. The console order is `console=tty1 console=<serial>`: kernel messages go to both, but the last one (the serial port) is `/dev/console`. If a message is still missing on the BMC screen, watch the serial / SOL console. An explicit `loglevel=` in the extra kernel arguments wins because it comes later on the line.
-
-### Firmware boot entry after flashing
-
-After each flash the backend removes stale entries with the same boot name (their partition GUID no longer exists), then creates or reuses the entry for the new ESP and puts it first in `BootOrder` (UEFI-booted flasher with `efibootmgr` only; otherwise it only warns). This changes the permanent boot order of the machine that flashes.
+GRUB and the kernel's EFI stub still show, then the monitor (or the BMC KVM) says "out of range": the kernel's display driver switched to a mode the screen rejects. The kernel arguments you give are left as they are, and the backend only adds `nomodeset` by default, which keeps the framebuffer mode the firmware already uses. Change it with `--video nomodeset | none | WIDTHxHEIGHT` (`WIDTHxHEIGHT` adds `video=WIDTHxHEIGHT@60`). It is skipped when your extra kernel arguments already contain `nomodeset` or `video=`. The flasher log shows it on the `Console` line. `nomodeset` disables the kernel graphics drivers (no GPU-accelerated desktop); a text console and a server workload are not affected.
 
 ### Boot from a chosen NVMe / USB disk (forced reboot)
 
