@@ -1570,6 +1570,61 @@ class Flasher:
         else:
             info("[dry-run] menuentry: linux /boot/%s/vmlinuz %s" % (self.boot_name, cmdline))
 
+    # ---- firmware boot entry ---------------------------------------------
+    def ensure_boot_entry(self):
+        """Make the firmware boot from this disk by itself. Boot entries of earlier flashes point at a partition
+        GUID that no longer exists, and grub-install's own NVRAM step fails silently on some firmware: the machine
+        then drops into the BIOS menu. Remove such stale entries, create a fresh one for this ESP and put it first
+        in BootOrder. Never fatal: the removable path \\EFI\\BOOT\\BOOT*.EFI is on the disk either way."""
+        log("Registering the firmware boot entry")
+        if self.dry:
+            info("[dry-run] efibootmgr: remove stale '%s' entries, create one for %s partition 1, set it first in BootOrder"
+                 % (self.boot_name, self.dev))
+            return
+        if not os.path.isdir("/sys/firmware/efi"):
+            info("WARNING: this system was not booted in UEFI mode - no firmware entry created; "
+                 "pick the disk in the BIOS boot menu (UEFI fallback \\EFI\\BOOT).")
+            return
+        if not which("efibootmgr"):
+            info("WARNING: efibootmgr is not installed - no firmware entry created; pick the disk in the BIOS boot menu.")
+            return
+
+        def efi(*args):
+            return subprocess.run(["efibootmgr"] + list(args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True)
+
+        present = {x.strip().lower() for x in out(["lsblk", "-rno", "PARTUUID"]).split() if x.strip()}
+        verbose = efi("-v").stdout
+        for line in verbose.splitlines():
+            m = re.match(r"Boot([0-9A-Fa-f]{4})\*?\s+(.*?)\s*(?:HD\(|PciRoot|$)", line)
+            g = re.search(r"HD\(\d+,GPT,([0-9A-Fa-f-]{36})", line)
+            if not (m and g and m.group(2).strip() == self.boot_name):
+                continue
+            if g.group(1).lower() not in present:
+                r = efi("-B", "-b", m.group(1))
+                info("removed stale firmware entry Boot%s '%s' (its partition no longer exists)%s"
+                     % (m.group(1), self.boot_name, "" if r.returncode == 0 else " - FAILED: " + r.stderr.strip()[-120:]))
+        mine = out(["lsblk", "-rno", "PARTUUID", self.p1]).strip().lower()
+        for line in efi("-v").stdout.splitlines():           # grub-install already made one for this ESP: reuse it
+            m = re.match(r"Boot([0-9A-Fa-f]{4})\*?\s", line)
+            if m and mine and mine in line.lower():
+                order = [x for x in re.sub(r"(?s).*BootOrder:\s*([^\n]*).*", r"\1", efi().stdout).strip().split(",")
+                         if x and x.upper() != m.group(1).upper()]
+                r = efi("-o", ",".join([m.group(1).upper()] + order))
+                info("firmware entry Boot%s already points at this disk; placed first in BootOrder%s"
+                     % (m.group(1).upper(), "" if r.returncode == 0 else " - FAILED: " + r.stderr.strip()[-120:]))
+                return
+        loader = "\\EFI\\BOOT\\" + ("BOOTX64.EFI" if self.arch == "x86_64" else "BOOTAA64.EFI")
+        r = efi("-c", "-d", self.dev, "-p", "1", "-L", self.boot_name, "-l", loader)
+        if r.returncode != 0:
+            info("WARNING: efibootmgr could not create the boot entry (%s). The disk still boots from the UEFI "
+                 "fallback path; pick it in the BIOS boot menu." % (r.stderr or r.stdout).strip()[-200:])
+            return
+        info("firmware entry '%s' created (%s) and placed first in BootOrder" % (self.boot_name, loader))
+        for line in efi().stdout.splitlines():
+            if line.startswith(("BootOrder", "BootCurrent", "Boot0")):
+                info("  " + line)
+
     # ---- cleanup ----------------------------------------------------------
     def cleanup(self):
         for m in (ROOT_MNT + "/dev/pts", ROOT_MNT + "/dev", ROOT_MNT + "/proc", ROOT_MNT + "/sys",
@@ -1592,6 +1647,8 @@ class Flasher:
                 self.install_live()
             else:
                 self.install_ram()
+            self.cleanup()                      # unmount first, then the firmware entry for the finished disk
+            self.ensure_boot_entry()
         finally:
             self.cleanup()
 
