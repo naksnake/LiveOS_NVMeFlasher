@@ -181,6 +181,23 @@ def out(cmd):
         return ""
 
 
+HIDING_ARGS = ("quiet", "splash", "$vt_handoff", "vt.handoff=7", "vt.handoff=1")
+
+
+def strip_hiding_args(text):
+    """Drop kernel arguments that hide boot messages (quiet / splash ...): a silent boot looks like a hang."""
+    return " ".join(t for t in (text or "").split() if t not in HIDING_ARGS)
+
+
+def visible_boot_args(arch):
+    """Arguments that keep the boot visible: full kernel log level, systemd status, early console on the
+    firmware framebuffer (x86_64) and on the ACPI/DT serial port (earlycon with no value)."""
+    args = ["loglevel=7", "systemd.show_status=true", "earlycon"]
+    if arch == "x86_64":
+        args.append("earlyprintk=efi,keep")
+    return " ".join(args)
+
+
 def part_dev(dev, n):
     """/dev/nvme0n1 -> /dev/nvme0n1p1 ; /dev/sdb -> /dev/sdb1 ; /dev/loop0 -> /dev/loop0p1"""
     return "%sp%d" % (dev, n) if dev[-1].isdigit() else "%s%d" % (dev, n)
@@ -436,7 +453,9 @@ class Flasher:
         self.arch_cfg = cfg["ARCH"] or "auto"
         self.arch = None                 # decided by set_arch()
         self.arch_source = ""
-        self.extra_cmdline = cfg["EXTRA_CMDLINE"] or ""
+        self.extra_cmdline = strip_hiding_args(cfg["EXTRA_CMDLINE"] or "")
+        if self.extra_cmdline != (cfg["EXTRA_CMDLINE"] or "").strip():
+            info("removed quiet/splash from the kernel arguments (a silent boot looks like a hang)")
         self.rootfs = cfg["ROOTFS"]
         self.rootfs_name = None
         self.rootfs_type = None
@@ -494,7 +513,8 @@ class Flasher:
         self.serial_baud = serial.rsplit(",", 1)[1] if serial else ""
         if serial and not self.serial_baud.isdigit():
             die("SERIAL must be PORT,BAUD (e.g. ttyS0,115200): %s" % serial)
-        self.console_args = "console=tty1" + (" console=%sn8" % serial if serial else "")
+        self.console_args = ("console=tty1" + (" console=%sn8" % serial if serial else "")
+                             + " " + visible_boot_args(self.arch))
 
     def learn_arch(self, detected, source):
         """Reconcile a detected architecture with the current one."""
@@ -1333,8 +1353,8 @@ class Flasher:
         # root=PARTUUID works with or without an initramfs. update-grub on the
         # target regenerates this later and keeps the serial console via
         # /etc/default/grub.d/*.cfg
-        if (self.tran == "usb" or not in_initrd) and "rootwait" not in (self.extra_cmdline or ""):
-            cmd_extra += " rootwait"           # USB / SCSI disks appear after the kernel starts looking for root
+        if "rootwait" not in (self.extra_cmdline or ""):
+            cmd_extra += " rootwait"           # the disk may appear after the kernel starts looking for root (USB, slow NVMe init)
         cmdline = "%s %s%s" % (self.console_args, self.extra_cmdline, cmd_extra)
         if not self.dry:
             os.makedirs(os.path.join(ROOT_MNT, "boot/grub"), exist_ok=True)
@@ -1359,6 +1379,7 @@ class Flasher:
             info("[dry-run] menuentry: linux %s root=PARTUUID=%s ro %s" % (in_kernel, root_partuuid, cmdline.strip()))
 
         self.finalize_chroot(kver, update_cfg=bool(in_initrd or kver))
+        self.unhide_boot(efi_dir)
 
         log("Result")
         if not self.dry:
@@ -1367,6 +1388,40 @@ class Flasher:
             print(out(["df", "-h", ROOT_MNT, efi_dir]), flush=True)
             for e in sorted(glob.glob(os.path.join(efi_dir, "EFI", "*"))):
                 info("EFI/" + os.path.basename(e))
+
+    def unhide_boot(self, efi_dir):
+        """update-grub writes the image's own arguments (quiet splash $vt_handoff) into grub.cfg: remove them so
+        a slow or failing boot shows its messages, and print the final kernel lines for the log."""
+        if self.dry:
+            info("[dry-run] strip quiet/splash from grub.cfg and /etc/default/grub*")
+            return
+        for f in glob.glob(os.path.join(ROOT_MNT, "etc/default/grub")) + glob.glob(os.path.join(ROOT_MNT, "etc/default/grub.d/*.cfg")):
+            try:
+                text = open(f, errors="replace").read()
+            except OSError:
+                continue
+            new = re.sub(r'(?m)^(\s*GRUB_CMDLINE_LINUX\w*\s*=\s*)(["\'])(.*?)\2',
+                         lambda m: m.group(1) + m.group(2) + strip_hiding_args(m.group(3)) + m.group(2), text)
+            if new != text:
+                open(f, "w").write(new)
+                info("removed quiet/splash from /%s" % os.path.relpath(f, ROOT_MNT))
+        cfg = os.path.join(ROOT_MNT, "boot/grub/grub.cfg")
+        try:
+            lines = open(cfg, errors="replace").read().split("\n")
+        except OSError:
+            return
+        fixed, shown = [], []
+        for ln in lines:
+            m = re.match(r"^(\s*linux(?:efi)?\s+)(\S+)(.*)$", ln)
+            if m:
+                ln = m.group(1) + m.group(2) + (" " + strip_hiding_args(m.group(3)) if m.group(3).strip() else "")
+                shown.append(ln.strip())
+            fixed.append(ln)
+        if fixed != lines:
+            open(cfg, "w").write("\n".join(fixed))
+            info("removed quiet/splash from grub.cfg kernel lines")
+        for ln in shown[:3]:
+            info("kernel line: " + ln)
 
     def refresh_identifiers(self, root_uuid, esp_uuid, root_partuuid):
         """A cloned rootfs / squashfs carries the build host's disk identifiers. Make everything that

@@ -164,6 +164,14 @@ The Options step starts with the arguments from `payload/<rootfs folder>/cmdline
 
 The backend always adds its own part, shown in the preview and not removable so the result still boots: for RAM mode `rw init_on_alloc=0 rdinit=/init`, and `console=tty1 console=<serial port>`. The serial port defaults to `ttyS0,115200` on x86_64 and `ttyAMA0,115200` on arm64; change it in the Serial console field.
 
+### Keeping the boot visible
+
+A silent boot looks like a hang, so every mode adds `loglevel=7 systemd.show_status=true earlycon` (plus `earlyprintk=efi,keep` on x86_64) to the kernel line, and removes `quiet`, `splash` and `$vt_handoff` from the arguments, from `/etc/default/grub*` and, after `update-grub`, from the generated `grub.cfg` of a Disk install. The flasher log prints the final `kernel line:`. A Disk install also always adds `rootwait`. The console order is `console=tty1 console=<serial>`: kernel messages go to both, but the last one (the serial port) is `/dev/console`. If a message is still missing on the BMC screen, watch the serial / SOL console. An explicit `loglevel=` in the extra kernel arguments wins because it comes later on the line.
+
+### Firmware boot entry after flashing
+
+After each flash the backend removes stale entries with the same boot name (their partition GUID no longer exists), then creates or reuses the entry for the new ESP and puts it first in `BootOrder` (UEFI-booted flasher with `efibootmgr` only; otherwise it only warns). This changes the permanent boot order of the machine that flashes.
+
 ### Boot from a chosen NVMe / USB disk (forced reboot)
 
 Choose "Boot from an NVMe / USB disk now (forced reboot)" and then a disk. There is no further question:
