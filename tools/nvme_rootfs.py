@@ -316,11 +316,12 @@ def elf_arch(path):
 
 EXTRA_DIRNAME = "extra"
 EXTRA_SUFFIXES = (".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tar")
-EXTRA_DEST = "root"                     # extracted into /root of the installed system; the originals are kept there too
+EXTRA_DEST = "root"                     # everything in payload/extra/ goes to /root of the installed system
 
 
 def find_extra_archives(*dirs):
-    """Archives in <dir>/extra/ for the directories given (payload folder of the rootfs / kernel)."""
+    """Every file under <dir>/extra/ (sub-folders included) for the directories given (payload folder of the
+    rootfs / kernel). Archives (EXTRA_SUFFIXES) are unpacked into /root, any other file is copied there."""
     found, seen = [], set()
     for d in dirs:
         if not d:
@@ -328,12 +329,21 @@ def find_extra_archives(*dirs):
         sub = os.path.join(d, EXTRA_DIRNAME)
         if not os.path.isdir(sub):
             continue
-        for n in sorted(os.listdir(sub)):
-            p = os.path.join(sub, n)
-            if n.endswith(EXTRA_SUFFIXES) and os.path.isfile(p) and os.path.realpath(p) not in seen:
-                seen.add(os.path.realpath(p))
-                found.append(p)
+        for root, dnames, fnames in os.walk(sub):
+            dnames.sort()
+            for n in sorted(fnames):
+                p = os.path.join(root, n)
+                if os.path.isfile(p) and os.path.realpath(p) not in seen:
+                    seen.add(os.path.realpath(p))
+                    found.append(p)
     return found
+
+
+def extra_relpath(path):
+    """Path of an extra file relative to its extra/ folder (what it is called under /root)."""
+    parts = os.path.abspath(path).split(os.sep)
+    i = len(parts) - 1 - parts[::-1].index(EXTRA_DIRNAME)
+    return os.path.join(*parts[i + 1:])
 
 
 def _unpack_any(blob):
@@ -720,46 +730,54 @@ class Flasher:
             info("kernel check: %s are modules - the initrd is required" % ", ".join(missing))
 
     def collect_extras(self):
-        """payload/extra/*.tar.gz -> unpacked into /root of the installed system (Disk install only)."""
+        """payload/extra/** -> /root of the installed system: *.tar.gz etc. unpacked, other files copied
+        (Disk install only)."""
         self.extras = find_extra_archives(os.path.dirname(self.rootfs_name), os.path.dirname(self.rootfs),
                                           os.path.dirname(self.kernel) if self.kernel else "")
         if not self.extras:
             return
         if self.mode != "disk":
-            info("NOTE: %d archive(s) in payload/%s are only installed by a Disk install; ignored in %s mode"
+            info("NOTE: %d file(s) in payload/%s are only installed by a Disk install; ignored in %s mode"
                  % (len(self.extras), EXTRA_DIRNAME, self.mode))
             self.extras = []
             return
         for p in self.extras:                                   # a broken archive must stop the run BEFORE the wipe
+            self.refuse_if_on_target(os.path.dirname(os.path.realpath(p)), "an extra file")
+            if not p.endswith(EXTRA_SUFFIXES):
+                continue
             cp = subprocess.run(["tar", "-tf", p], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.PIPE, text=True)
             if cp.returncode != 0:
                 die("extra archive %s is not a readable tar archive (%s). Nothing was written."
                     % (os.path.basename(p), (cp.stderr.strip().splitlines() or ["?"])[-1]))
-            self.refuse_if_on_target(os.path.dirname(os.path.realpath(p)), "an extra archive")
-        info("extras: %s -> /%s (originals kept there too)"
-             % (", ".join(os.path.basename(p) for p in self.extras), EXTRA_DEST))
+        info("extras: %s -> /%s (archives are unpacked, the originals kept there too)"
+             % (", ".join(extra_relpath(p) for p in self.extras), EXTRA_DEST))
 
     def install_extras(self):
-        """Copy each extra archive to /root and unpack it into /root (ownership root, modes kept)."""
+        """Copy every extra file to /root (folder layout kept) and unpack the archives into /root
+        (ownership root, modes kept)."""
         if not getattr(self, "extras", None):
             return
-        log("Installing %d extra archive(s) into /%s" % (len(self.extras), EXTRA_DEST))
+        log("Installing %d extra file(s) into /%s" % (len(self.extras), EXTRA_DEST))
         dest = os.path.join(ROOT_MNT, EXTRA_DEST)
         if self.dry:
             for p in self.extras:
-                info("[dry-run] copy %s -> /%s/ and tar -xf into /%s" % (os.path.basename(p), EXTRA_DEST, EXTRA_DEST))
+                info("[dry-run] copy %s -> /%s/%s%s" % (extra_relpath(p), EXTRA_DEST, extra_relpath(p),
+                                                       " and tar -xf into /" + EXTRA_DEST if p.endswith(EXTRA_SUFFIXES) else ""))
             return
         fresh = not os.path.isdir(dest)
         os.makedirs(dest, exist_ok=True)
         if fresh:
             os.chmod(dest, 0o700)
         for p in self.extras:
-            name = os.path.basename(p)
-            shutil.copy2(p, os.path.join(dest, name))
-            rc = subprocess.call(["tar", "-xf", p, "-C", dest, "--no-same-owner", "--no-overwrite-dir", "-p"], stdin=subprocess.DEVNULL)
-            if rc != 0:
-                die("unpacking extra archive %s into /%s failed (tar exit %d)" % (name, EXTRA_DEST, rc))
+            name = extra_relpath(p)
+            target = os.path.join(dest, name)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            shutil.copy2(p, target)
+            if p.endswith(EXTRA_SUFFIXES):
+                rc = subprocess.call(["tar", "-xf", p, "-C", dest, "--no-same-owner", "--no-overwrite-dir", "-p"], stdin=subprocess.DEVNULL)
+                if rc != 0:
+                    die("unpacking extra archive %s into /%s failed (tar exit %d)" % (name, EXTRA_DEST, rc))
             info("installed %s" % name)
         os.sync()
 
@@ -1042,7 +1060,7 @@ class Flasher:
             print(" NOTE           : cpio carries no xattrs/ACLs/file capabilities (setcap);")
             print("                  for a disk install rootfs.tar.gz is the better input.")
         if getattr(self, "extras", None):
-            print(" Extra archives : %s  -> /%s" % (", ".join(os.path.basename(p) for p in self.extras), EXTRA_DEST))
+            print(" Extra files    : %s  -> /%s" % (", ".join(extra_relpath(p) for p in self.extras), EXTRA_DEST))
         print(" Kernel         : %s" % (self.kernel or "(from archive /boot)"))
         print(" Initrd         : %s" % (self.initrd or "(from archive /boot)"))
         print(" Console        : %s" % self.console_args)

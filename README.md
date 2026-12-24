@@ -265,7 +265,7 @@ The disk list shows **NVMe and USB disks** (each row has its transport: `NVMe`, 
 
 ## Extra files for /root (`payload/extra/`)
 
-Any `*.tar.gz` (also `.tgz`, `.tar.xz`, `.tar.bz2`, `.tar.zst`, `.tar`) in the `extra/` sub-folder of the payload is installed by a **Disk install** automatically, no selection needed:
+Every file in the `extra/` sub-folder of the payload (sub-folders included) is copied to `/root` by a **Disk install** automatically, no selection needed. A `*.tar.gz` (also `.tgz`, `.tar.xz`, `.tar.bz2`, `.tar.zst`, `.tar`) is unpacked there as well; any other file is only copied, keeping its folder layout:
 
 ```
 payload/
@@ -274,11 +274,13 @@ payload/
   extra/
     file.xxx.tar.gz      ->  unpacked into /root/   (files owned by root, modes kept)
                              and the original kept as /root/file.xxx.tar.gz
+    run.sh, data.bin     ->  copied to /root/run.sh, /root/data.bin
+    tools/a.conf         ->  copied to /root/tools/a.conf
 ```
 
-- A top-level folder inside the archive ends up as `/root/<folder>/`; archive paths are relative to `/root`.
-- The archives are checked before the disk is wiped (readable by `tar`, and against `/payload/SHA256SUMS`, which `make_iso.sh` also creates for them); a broken one stops the run with nothing written.
-- They are not offered as rootfs images, and RAM mode ignores them (they say so in the log).
+- A top-level folder inside an archive ends up as `/root/<folder>/`; archive paths are relative to `/root`.
+- The archives are checked before the disk is wiped (archives must be readable by `tar`; every file is checked against `/payload/SHA256SUMS`, which `make_iso.sh` also creates for them); a broken one stops the run with nothing written.
+- Extra files are not offered as rootfs images, and RAM mode ignores them (they say so in the log).
 - The step runs right after the rootfs is unpacked, so the archive wins over same-named files from the rootfs.
 
 ## Kernel only (squashfs + vmlinuz, no initrd)
