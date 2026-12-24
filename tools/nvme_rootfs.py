@@ -20,17 +20,18 @@ Output: a UEFI-bootable NVMe that uses the full disk capacity
       are run in a chroot so the disk ends up like a stock Ubuntu install.
       Files written on the running system persist across reboots.
 
-  MODE "live" - LIVE boot from a squashfs (filesystem.squashfs + initrd + vmlinuz)
-      GPT: p1 ESP FAT32 (default 1GiB) holding GRUB + vmlinuz + initrd,
-           p2 ext4 label LIVE holding <dir>/filesystem.squashfs (no 4GiB limit).
-      The initrd (casper / live-boot / dracut, auto-detected) finds the
-      squashfs on the LIVE partition and builds the root filesystem from it.
-
-  MODE "ram" - RAM boot from the NVMe (usb_rootfs.sh layout)
-      GPT: p1 ESP FAT32 (ESP_SIZE, default 8GiB) holding vmlinuz + cpio.gz
-           p2 data ext4 (rest of the disk)
-      GRUB loads the cpio.gz as initramfs (rdinit=/init); changes are lost
-      on reboot, the data partition is free for persistent storage.
+  MODE "ram" - RAM boot from the NVMe
+      With a cpio.gz (usb_rootfs.sh layout):
+        GPT: p1 ESP FAT32 (ESP_SIZE, default 8GiB) holding vmlinuz + cpio.gz
+             p2 data ext4 (rest of the disk)
+        GRUB loads the cpio.gz as initramfs (rdinit=/init); changes are lost
+        on reboot, the data partition is free for persistent storage.
+      With a squashfs (+ initrd + vmlinuz):
+        GPT: p1 ESP FAT32 (default 1GiB) holding GRUB + vmlinuz + initrd,
+             p2 ext4 label LIVE holding <dir>/filesystem.squashfs (no 4GiB limit).
+        The initrd (casper / live-boot / dracut, auto-detected) copies the
+        squashfs into RAM (toram); changes are lost on reboot and the machine
+        needs more RAM than the squashfs.
 
 Safety (the script NEVER prompts, so these are the only guards):
   - target must be a whole disk (never a partition)
@@ -84,9 +85,9 @@ CONFIG = {
     "ARCH": "auto",
 
     # "disk" = persistent normal OS disk (default), "ram" = RAM boot from ESP
-    "MODE": "disk",                # disk | ram | live (live = filesystem.squashfs + initrd + vmlinuz)
+    "MODE": "disk",                # disk | ram (ram + squashfs = filesystem.squashfs + initrd + vmlinuz, loaded with toram)
 
-    # live mode: initrd flavour -> kernel arguments. auto | casper | live | dracut
+    # ram mode + squashfs: initrd flavour -> kernel arguments. auto | casper | live | dracut
     "LIVE_STYLE": "auto",
 
     # ESP size; None -> 1GiB for disk mode, 8GiB for ram mode
@@ -99,10 +100,9 @@ CONFIG = {
     # Explicit input files (None = auto-detect in SEARCH_DIR).
     #   disk mode: *.tar.gz preferred, *.cpio.gz accepted
     #   ram  mode: *.cpio.gz required
-    #   live mode: *.squashfs required (+ KERNEL and INITRD)
     "ROOTFS": None,          # e.g. "/root/ubuntu_rootfs.cpio.gz"
     "KERNEL": None,          # e.g. "/root/vmlinuz"  (required in ram mode)
-    "INITRD": None,          # e.g. "/root/initrd.img" (live mode: required; disk mode: fallback only)
+    "INITRD": None,          # e.g. "/root/initrd.img" (ram + squashfs: required; disk mode: fallback only)
 
     # Kernel serial console: "auto" (ttyS0 on x86_64 / ttyAMA0 on arm64),
     # "none", or "PORT,BAUD" such as "ttyS1,115200"
@@ -433,21 +433,21 @@ class Flasher:
         self.kernel = cfg["KERNEL"]
         self.initrd = cfg["INITRD"]
         self.live_style = cfg.get("LIVE_STYLE") or "auto"
-        self.live_boot = self.mode == "live"          # squashfs booted through its initrd (also RAM mode + squashfs)
+        self.live_boot = False                        # set in resolve_inputs: RAM mode + squashfs (initrd loads it with toram)
         self.p1 = part_dev(self.dev, 1)
         self.p2 = part_dev(self.dev, 2)
         self.gz = ["pigz", "-dc"] if which("pigz") else ["gzip", "-dc"]
 
     # ---- validation -------------------------------------------------------
     def validate(self):
-        if self.mode not in ("disk", "ram", "live"):
-            die("MODE must be 'disk', 'ram' or 'live'")
+        if self.mode not in ("disk", "ram"):
+            die("MODE must be 'disk' or 'ram'")
         if self.live_style not in ("auto", "casper", "live", "dracut"):
             die("LIVE_STYLE must be auto, casper, live or dracut")
         if not self.boot_name or any(not (c.isalnum() or c in "-_") for c in self.boot_name):
             die("BOOT_NAME may only contain letters, digits, '-', '_': %r" % self.boot_name)
 
-        esp = self.cfg["ESP_SIZE"] or {"disk": "1GiB", "live": "1GiB"}.get(self.mode, "8GiB")
+        esp = self.cfg["ESP_SIZE"] or {"disk": "1GiB"}.get(self.mode, "8GiB")
         self.esp_size = esp
         self.esp_mib = size_to_mib(esp)
         self.esp_start_mib = 1
@@ -581,9 +581,7 @@ class Flasher:
             return None
 
         if not self.rootfs:
-            if self.mode == "live":
-                self.rootfs = find("rootfs squashfs", ["*.squashfs", "*.sqsh", "*.sfs"])
-            elif self.mode == "disk":
+            if self.mode == "disk":
                 self.rootfs = (find("rootfs tar.gz", ["*.tar.gz", "*.tgz"])
                                or find("rootfs cpio.gz", ["*.cpio.gz", "*.gz.cpio"])
                                or find("rootfs squashfs", ["*.squashfs", "*.sqsh", "*.sfs"]))
@@ -599,8 +597,6 @@ class Flasher:
         if n.endswith(SQUASH_SUFFIXES):
             self.rootfs_type = "squash"
             self.check_squashfs()
-        elif self.mode == "live":
-            die("live mode needs a .squashfs image: %s" % n)
         elif n.endswith((".cpio.gz", ".gz.cpio")):
             self.rootfs_type = "cpio"
         elif n.endswith((".tar.gz", ".tgz")):
@@ -608,7 +604,7 @@ class Flasher:
         else:
             die("rootfs must be .cpio.gz, .tar.gz or .squashfs: %s" % n)
         if self.mode == "ram" and self.rootfs_type == "squash":
-            self.live_boot = True                       # RAM mode + squashfs = live boot with toram
+            self.live_boot = True                       # RAM mode + squashfs = squashfs booted through its initrd with toram
             if not self.cfg["ESP_SIZE"]:                # ESP only holds kernel + initrd now
                 self.esp_size, self.esp_mib = "1GiB", 1024
                 self.esp_end_mib = self.esp_start_mib + self.esp_mib
@@ -626,10 +622,10 @@ class Flasher:
             self.kernel = find("kernel", ["vmlinuz*", "*vmlinuz*"] if self.rootfs_type == "squash" else ["vmlinuz*"])
         if not self.initrd:
             self.initrd = find("initrd", ["*initrd*", "*initramfs*"] if self.rootfs_type == "squash" else ["initrd.img*"])
-        if self.mode in ("ram", "live") and not self.kernel:
-            die("%s mode needs a kernel (CONFIG['KERNEL'] / --kernel)" % self.mode)
+        if self.mode == "ram" and not self.kernel:
+            die("ram mode needs a kernel (CONFIG['KERNEL'] / --kernel)")
         if self.live_boot and not self.initrd:
-            die("live mode needs an initrd (CONFIG['INITRD'] / --initrd)")
+            die("ram mode with a squashfs needs an initrd (CONFIG['INITRD'] / --initrd)")
         if self.kernel and not os.path.isfile(self.kernel):
             die("kernel not found: %s" % self.kernel)
         if self.initrd and not os.path.isfile(self.initrd):
@@ -1495,7 +1491,7 @@ class Flasher:
         else:
             info("[dry-run] menuentry: linux /boot/%s/vmlinuz %s" % (self.boot_name, cmdline))
 
-    # ---- live mode (squashfs + initrd + vmlinuz) -------------------------
+    # ---- ram mode with a squashfs (squashfs + initrd + vmlinuz, toram) ----
     def install_live(self):
         log("Mounting ESP")
         sh(["mkdir", "-p", ESP_MNT, ROOT_MNT], dry=self.dry)
@@ -1527,7 +1523,7 @@ class Flasher:
                 die("copied squashfs size differs from the source - the target disk may be failing")
 
         log("Writing grub.cfg (live boot: %s)" % self.live_style)
-        cmdline = ("%s %s %s %s" % (LIVE_STYLES[self.live_style][0], LIVE_TORAM[self.live_style] if self.mode == "ram" else "",
+        cmdline = ("%s %s %s %s" % (LIVE_STYLES[self.live_style][0], LIVE_TORAM[self.live_style],
                                     self.console_args, self.extra_cmdline)).strip()
         cmdline = " ".join(cmdline.split())
         if not self.dry:
@@ -1537,7 +1533,7 @@ class Flasher:
                 f.write('menuentry "%s (UEFI %s squashfs from NVMe, %s)" {\n'
                         "    linux /boot/%s/vmlinuz %s\n"
                         "    initrd /boot/%s/initrd.img\n}\n"
-                        % (self.boot_name, "RAM" if self.mode == "ram" else "live", self.arch, self.boot_name, cmdline, self.boot_name))
+                        % (self.boot_name, "RAM", self.arch, self.boot_name, cmdline, self.boot_name))
             cfg = ["set timeout=5", "set default=0"]
             if self.serial:
                 cfg += ["serial --unit=0 --speed=%s" % self.serial_baud,
@@ -1595,11 +1591,9 @@ class Flasher:
         if self.mode == "disk":
             print("  2. Login on tty1/serial (root autologin if the clone enabled it)")
             print("  3. Verify:  /usr/local/sbin/vr-verify-server.sh root")
-        elif self.live_boot and self.mode == "ram":
+        elif self.live_boot:
             print("  2. The squashfs is copied into RAM at boot (toram); changes are lost on reboot")
             print("     (needs RAM larger than the squashfs; the NVMe can be left in place)")
-        elif self.live_boot:
-            print("  2. The OS boots from the squashfs on %s (label 'LIVE')" % self.p2)
         else:
             print("  2. The OS runs from RAM; changes are lost on reboot")
             print("  3. Persistent storage: mount %s (label 'data') from inside the OS" % self.p2)
@@ -1618,15 +1612,15 @@ def parse_args(argv):
     p.add_argument("--boot-name", default=CONFIG["BOOT_NAME"], help="GRUB label / EFI bootloader id")
     p.add_argument("--arch", choices=["auto", "x86_64", "arm64"], default=CONFIG["ARCH"],
                    help="auto = detect from the kernel image / rootfs")
-    p.add_argument("--mode", choices=["disk", "ram", "live"], default=CONFIG["MODE"],
-                   help="disk = normal install, ram = RAM boot, live = filesystem.squashfs + initrd + vmlinuz")
+    p.add_argument("--mode", choices=["disk", "ram"], default=CONFIG["MODE"],
+                   help="disk = normal install, ram = RAM boot (cpio.gz, or squashfs + initrd loaded with toram)")
     p.add_argument("--live-style", choices=["auto", "casper", "live", "dracut"], default=CONFIG["LIVE_STYLE"],
-                   help="live mode: initrd flavour (auto = detect from the initrd)")
+                   help="ram mode + squashfs: initrd flavour (auto = detect from the initrd)")
     p.add_argument("--esp-size", default=CONFIG["ESP_SIZE"], help="e.g. 1GiB, 8GiB, 512MiB")
     p.add_argument("--search-dir", default=CONFIG["SEARCH_DIR"], help="where to look for input files")
-    p.add_argument("--rootfs", default=CONFIG["ROOTFS"], help=".cpio.gz / .tar.gz / .squashfs (disk), .cpio.gz (ram), .squashfs (live)")
+    p.add_argument("--rootfs", default=CONFIG["ROOTFS"], help=".cpio.gz / .tar.gz / .squashfs (disk), .cpio.gz or .squashfs (ram)")
     p.add_argument("--kernel", default=CONFIG["KERNEL"], help="vmlinuz (required in ram mode)")
-    p.add_argument("--initrd", default=CONFIG["INITRD"], help="initrd (required in live mode; disk-mode fallback only)")
+    p.add_argument("--initrd", default=CONFIG["INITRD"], help="initrd (required for ram + squashfs; disk-mode fallback only)")
     p.add_argument("--serial", default=CONFIG["SERIAL"], help="auto | none | PORT,BAUD")
     p.add_argument("--cmdline", default=CONFIG["EXTRA_CMDLINE"], help="extra kernel arguments")
     p.add_argument("--dry-run", action="store_true", default=CONFIG["DRY_RUN"], help="print steps, touch nothing")

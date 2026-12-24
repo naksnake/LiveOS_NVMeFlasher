@@ -82,8 +82,6 @@ def preview_cmdline(mode, serial, extra, arch, squash=False):
     cons = console_args(serial, arch)
     if mode == "ram" and squash:
         return ("boot=casper|live|dracut + toram (auto-detected from the initrd) %s %s" % (cons, extra)).strip()
-    if mode == "live":
-        return ("boot=casper|live|dracut (auto-detected from the initrd) %s %s" % (cons, extra)).strip()
     if mode == "ram":
         return ("rw init_on_alloc=0 rdinit=/init %s %s" % (cons, extra)).strip()
     return ("root=PARTUUID=<auto> ro %s %s" % (cons, extra)).strip()
@@ -513,8 +511,6 @@ class UI:
 
     def next_mode(self):
         st = self.st
-        if st.rootfs_path.endswith(core.SQUASH_SUFFIXES):
-            return {"disk": "ram", "ram": "live"}.get(st.mode, "disk")   # squashfs: disk -> RAM (toram) -> live
         return "disk" if st.mode == "ram" else "ram"
 
     def karch(self):
@@ -543,7 +539,7 @@ class UI:
             lab = {"mode": "Mode", "name": "Boot entry name", "serial": "Serial console", "extra": "Extra kernel args", "esp": "ESP size"}
             vals = {
                 "mode": " ".join("(%s) %s" % ("*" if st.mode == m else " ", n)
-                                 for m, n in (("ram", "RAM boot"), ("disk", "Disk install"), ("live", "Live squashfs"))),
+                                 for m, n in (("ram", "RAM boot"), ("disk", "Disk install"))),
                 "name": st.boot_name,
                 "serial": st.serial,
                 "extra": st.extra,
@@ -556,7 +552,7 @@ class UI:
                 at = self.A_SEL if cur == i else 0
                 self.put(y + i * 2, 1, ("> " if cur == i else "  ") + "%-18s" % lab[f], curses.A_BOLD)
                 self.put(y + i * 2, 22, (vals[f] or "").ljust(w - 24)[:w - 24], at if cur == i else self.A_DIM if not vals[f] else 0)
-            hints = {"mode": "SPACE switches mode (cpio.gz = RAM / Disk, tar.gz = Disk, squashfs = Disk / RAM / Live).",
+            hints = {"mode": "SPACE switches mode (cpio.gz = RAM / Disk, tar.gz = Disk, squashfs = Disk / RAM).",
                      "name": "Name of the boot entry (letters, digits, - and _).",
                      "serial": "auto | none | ttyS0,115200 | ttyAMA0,115200   (serial / SOL console)",
                      "extra": "Added to the kernel command line (default: cmdline.txt in the payload).",
@@ -586,8 +582,8 @@ class UI:
                                          "kernel": st.kernel_path, "esp_size": st.esp})
                     err = "" if err.startswith("Please select") else err
                     is_sq = st.rootfs_path.endswith(core.SQUASH_SUFFIXES)
-                    if (st.mode == "live" or (st.mode == "ram" and is_sq)) and not st.initrd_path:
-                        err = "Live boot needs an initrd next to the squashfs / kernel."
+                    if st.mode == "ram" and is_sq and not st.initrd_path:
+                        err = "RAM boot with a squashfs needs an initrd next to the squashfs / kernel."
                     elif st.mode == "ram" and not is_sq and not st.rootfs_path.endswith((".cpio.gz", ".gz.cpio")):
                         err = "RAM boot needs a .cpio.gz rootfs - switch Mode or choose another rootfs."
                     elif st.mode == "ram" and not st.kernel_path:
@@ -644,7 +640,7 @@ class UI:
             self.put(y, 2, "rootfs : %s" % os.path.basename(st.rootfs_path))
             self.put(y + 1, 2, "kernel : %s%s" % (os.path.basename(st.kernel_path) if st.kernel_path else "(inside the rootfs)",
                                                   ("     initrd: %s" % (os.path.basename(st.initrd_path) or "-")) if st.rootfs_path.endswith(core.SQUASH_SUFFIXES) else ""))
-            self.put(y + 2, 2, "mode   : %s     boot entry: %s" % ({"ram": "RAM boot", "live": "Live squashfs"}.get(st.mode, "Disk install"), st.boot_name))
+            self.put(y + 2, 2, "mode   : %s     boot entry: %s" % ({"ram": "RAM boot"}.get(st.mode, "Disk install"), st.boot_name))
             prev = preview_cmdline(st.mode, st.serial, st.extra, self.karch(), st.rootfs_path.endswith(core.SQUASH_SUFFIXES))
             self.put(y + 3, 2, "cmdline: %s" % prev[: w - 12], self.A_OK)
             if len(disks) > 1:

@@ -221,7 +221,7 @@ The tool refuses a vmlinuz whose architecture differs from the running live syst
 
 - **Server ISO layer chain:** the chain is read from `conf/conf.d/default-layer.conf` inside `casper/initrd`, and the new layer is selected with the `layerfs-path=` boot argument. Whether casper lets this argument override the initrd default must be confirmed on a real image.
 - **Text mode target:** `systemd.unit=nvme-flash.target` must replace the default target in the casper live environment and keep the installer from starting.
-- **Tools inside the live image:** `parted`, `mkfs.vfat`, `mkfs.ext4`, `grub-install`, `blkid`, `wipefs`, `lsblk`, `mount`, `findmnt`, `cpio`, `tar`, `gzip`, python3 (the list lives in `REQUIRED_TOOLS` in `tools/nvme_flash_core.py`); recommended: `sgdisk`, `pigz`, `fuser` (psmisc), `zstd` (reads zstd initrds for Live squashfs mode), `unsquashfs` (squashfs-tools, unpacks a .squashfs rootfs), `efibootmgr`; the GRUB modules in `/usr/lib/grub/<arch>-efi` and, for the boot-from-NVMe feature, `efibootmgr` are required. `make_iso.sh` bundles the missing ones by default. This was checked against the real Ubuntu 24.04 archive for x86_64; the arm64 path through `ports.ubuntu.com` has not been run.
+- **Tools inside the live image:** `parted`, `mkfs.vfat`, `mkfs.ext4`, `grub-install`, `blkid`, `wipefs`, `lsblk`, `mount`, `findmnt`, `cpio`, `tar`, `gzip`, python3 (the list lives in `REQUIRED_TOOLS` in `tools/nvme_flash_core.py`); recommended: `sgdisk`, `pigz`, `fuser` (psmisc), `zstd` (reads zstd initrds for RAM + squashfs mode), `unsquashfs` (squashfs-tools, unpacks a .squashfs rootfs), `efibootmgr`; the GRUB modules in `/usr/lib/grub/<arch>-efi` and, for the boot-from-NVMe feature, `efibootmgr` are required. `make_iso.sh` bundles the missing ones by default. This was checked against the real Ubuntu 24.04 archive for x86_64; the arm64 path through `ports.ubuntu.com` has not been run.
 - **Boot from NVMe:** tested with simulated firmware only. Some server firmware (especially on BMC platforms) may ignore `BootNext`.
 - **Signature key:** if the 26.04 signing key is newer than your `ubuntu-keyring`, the signature check fails. Update the package, or use `--skip-gpg` only if you accept the SHA256 check alone.
 - **Platforms:** nothing has been run on GB300, VR200 or B300 hardware, including serial port names and BMC virtual media. If your serial port differs from the defaults, pass `--console "..."`.
@@ -240,9 +240,8 @@ A `.squashfs` can be chosen like a `.tar.gz` / `.cpio.gz`; put it in the same pa
 |---|---|
 | Disk install (default) | `unsquashfs` onto the NVMe ext4 root. The image's own `/boot/vmlinuz-*` is used; the kernel and initrd from the payload are used only when the image has none. |
 | RAM boot | `filesystem.squashfs` goes to an ext4 `LIVE` partition, kernel + initrd to the ESP, and `toram` (casper / live-boot) or `rd.live.ram=1` (dracut) makes the initrd load it into RAM. Changes are lost on reboot; the machine needs more RAM than the squashfs. |
-| Live squashfs | Same layout without `toram`: boots straight from the NVMe. |
 
-**Identifiers are refreshed for the new disk.** The partitions get new UUIDs/PARTUUIDs, and a Disk install then rewrites `/etc/fstab` and `root=PARTUUID=` in `grub.cfg`, removes stale `root=`/`resume=` UUID arguments from `/etc/default/grub*`, sets `RESUME=none` in `/etc/initramfs-tools/conf.d/*`, deletes the image's old `grub.cfg`/`grubenv`, empties `/etc/machine-id` (regenerated on first boot), and lists any remaining old UUIDs in `crypttab`, `mdadm.conf` and `.swap`/`.mount` units as warnings. When the initrd comes from the payload, `noresume` is added to the kernel line. RAM and Live modes find the squashfs by directory and label (`LIVE`), not by UUID.
+**Identifiers are refreshed for the new disk.** The partitions get new UUIDs/PARTUUIDs, and a Disk install then rewrites `/etc/fstab` and `root=PARTUUID=` in `grub.cfg`, removes stale `root=`/`resume=` UUID arguments from `/etc/default/grub*`, sets `RESUME=none` in `/etc/initramfs-tools/conf.d/*`, deletes the image's old `grub.cfg`/`grubenv`, empties `/etc/machine-id` (regenerated on first boot), and lists any remaining old UUIDs in `crypttab`, `mdadm.conf` and `.swap`/`.mount` units as warnings. When the initrd comes from the payload, `noresume` is added to the kernel line. RAM mode finds the squashfs by directory and label (`LIVE`), not by UUID.
 
 ## Recommended end-to-end procedure (squashfs)
 
@@ -279,7 +278,7 @@ payload/
 
 - A top-level folder inside the archive ends up as `/root/<folder>/`; archive paths are relative to `/root`.
 - The archives are checked before the disk is wiped (readable by `tar`, and against `/payload/SHA256SUMS`, which `make_iso.sh` also creates for them); a broken one stops the run with nothing written.
-- They are not offered as rootfs images, and RAM / Live modes ignore them (they say so in the log).
+- They are not offered as rootfs images, and RAM mode ignores them (they say so in the log).
 - The step runs right after the rootfs is unpacked, so the archive wins over same-named files from the rootfs.
 
 ## Kernel only (squashfs + vmlinuz, no initrd)
