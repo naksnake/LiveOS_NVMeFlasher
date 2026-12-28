@@ -455,9 +455,9 @@ def nearest_initrd(rootfs_path, kernel_path, initrds):
 
 
 def guess_mode(rootfs_path, kernel_path):
-    """squashfs -> live boot; cpio.gz + vmlinuz -> ram boot; tar.gz -> persistent disk install."""
+    """cpio.gz + vmlinuz -> ram boot; tar.gz / squashfs -> persistent disk install (RAM + squashfs is opt-in)."""
     if rootfs_path and rootfs_path.endswith(SQUASH_SUFFIXES):
-        return "disk"                                  # unpacked onto the NVMe like a tar.gz (Live mode is opt-in)
+        return "disk"                                  # unpacked onto the NVMe like a tar.gz (RAM + squashfs is opt-in)
     if rootfs_path and rootfs_path.endswith((".tar.gz", ".tgz")):
         return "disk"
     if rootfs_path and kernel_path:
@@ -475,8 +475,8 @@ def nearest_kernel(rootfs_path, kernels):
 
 
 def stages_for(mode, rootfs_path):
-    """Progress table for the backend's output of this mode (RAM + squashfs prints the live-boot steps)."""
-    if mode == "live" or (mode == "ram" and rootfs_path.endswith(SQUASH_SUFFIXES)):
+    """Progress table for the backend's output of this mode (RAM + squashfs prints the squashfs steps)."""
+    if mode == "ram" and rootfs_path.endswith(SQUASH_SUFFIXES):
         return STAGES_LIVE
     return STAGES_RAM if mode == "ram" else STAGES_DISK
 
@@ -534,13 +534,11 @@ def validate(opts):
     if not opts["rootfs"].endswith(ROOTFS_SUFFIXES):
         return "rootfs must be .cpio.gz, .tar.gz or .squashfs."
     is_sq = opts["rootfs"].endswith(SQUASH_SUFFIXES)
-    if opts["mode"] == "live" and not is_sq:
-        return "Live mode needs a .squashfs rootfs."
-    if opts["mode"] == "live" or (opts["mode"] == "ram" and is_sq):
+    if opts["mode"] == "ram" and is_sq:
         if not opts.get("kernel") or not os.path.isfile(opts["kernel"]):
-            return "Live mode requires a vmlinuz."
+            return "RAM mode with a squashfs requires a vmlinuz."
         if not opts.get("initrd") or not os.path.isfile(opts["initrd"]):
-            return "Live mode requires an initrd (put it next to the squashfs)."
+            return "RAM mode with a squashfs requires an initrd (put it next to the squashfs)."
     if opts["mode"] == "ram" and not is_sq:
         if not opts["rootfs"].endswith((".cpio.gz", ".gz.cpio")):
             return "RAM mode needs a .cpio.gz rootfs."
