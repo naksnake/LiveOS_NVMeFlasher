@@ -108,11 +108,9 @@ CONFIG = {
     # "none", or "PORT,BAUD" such as "ttyS1,115200"
     "SERIAL": "auto",
 
-    # Extra kernel command line arguments
-    "EXTRA_CMDLINE": "",
-    # screen "out of range" after the kernel starts (the KMS driver picks a mode the monitor / BMC KVM rejects):
-    #   nomodeset = keep the firmware framebuffer mode (default) | none = add nothing | 1024x768 = video=1024x768@60
-    "VIDEO": "nomodeset",
+    # Extra kernel command line arguments (nomodeset: against an 'out of range' screen once the kernel's
+    # display driver switches mode; pass --cmdline "" to boot without it)
+    "EXTRA_CMDLINE": "nomodeset",
 
     # True = print every step, write nothing
     "DRY_RUN": False,
@@ -497,20 +495,7 @@ class Flasher:
         self.serial_baud = serial.rsplit(",", 1)[1] if serial else ""
         if serial and not self.serial_baud.isdigit():
             die("SERIAL must be PORT,BAUD (e.g. ttyS0,115200): %s" % serial)
-        self.console_args = ("console=tty1" + (" console=%sn8" % serial if serial else "")
-                             + self.video_arg())
-
-    def video_arg(self):
-        """Kernel argument that avoids an 'out of range' screen. Skipped when the extra arguments already decide."""
-        v = (self.cfg.get("VIDEO") or "none").strip()
-        extra = (self.extra_cmdline or "").split()
-        if v == "none" or "nomodeset" in extra or any(t.startswith("video=") for t in extra):
-            return ""
-        if v == "nomodeset":
-            return " nomodeset"
-        if re.fullmatch(r"\d{3,5}x\d{3,5}(@\d{2,3})?", v):
-            return " video=%s" % (v if "@" in v else v + "@60")
-        die("VIDEO must be nomodeset, none or WIDTHxHEIGHT (e.g. 1024x768): %s" % v)
+        self.console_args = "console=tty1" + (" console=%sn8" % serial if serial else "")
 
     def learn_arch(self, detected, source):
         """Reconcile a detected architecture with the current one."""
@@ -1714,8 +1699,6 @@ def parse_args(argv):
     p.add_argument("--initrd", default=CONFIG["INITRD"], help="initrd (required for ram + squashfs; disk-mode fallback only)")
     p.add_argument("--serial", default=CONFIG["SERIAL"], help="auto | none | PORT,BAUD")
     p.add_argument("--cmdline", default=CONFIG["EXTRA_CMDLINE"], help="extra kernel arguments")
-    p.add_argument("--video", default=CONFIG["VIDEO"],
-                   help="nomodeset | none | WIDTHxHEIGHT - avoids an 'out of range' screen once the kernel starts")
     p.add_argument("--dry-run", action="store_true", default=CONFIG["DRY_RUN"], help="print steps, touch nothing")
     p.add_argument("--yes", action="store_true", help="accepted for compatibility (the script never prompts)")
     return p.parse_args(argv)
@@ -1728,7 +1711,7 @@ def main(argv=None):
         "DEVICE": a.device, "BOOT_NAME": a.boot_name, "ARCH": a.arch, "MODE": a.mode,
         "ESP_SIZE": a.esp_size, "SEARCH_DIR": a.search_dir, "ROOTFS": a.rootfs,
         "KERNEL": a.kernel, "INITRD": a.initrd, "LIVE_STYLE": a.live_style, "SERIAL": a.serial,
-        "EXTRA_CMDLINE": a.cmdline, "VIDEO": a.video, "DRY_RUN": a.dry_run,
+        "EXTRA_CMDLINE": a.cmdline, "DRY_RUN": a.dry_run,
     })
     # unattended: nothing may ever read the terminal
     try:

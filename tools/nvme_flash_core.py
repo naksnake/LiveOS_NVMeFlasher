@@ -38,6 +38,10 @@ def missing_tool_list(tools):
 
 
 SQUASH_SUFFIXES = (".squashfs", ".sqsh", ".sfs")
+# Initial value of the editable "extra kernel arguments" (ends up in /proc/cmdline of the booted system).
+# nomodeset keeps the firmware framebuffer mode: without it the kernel's display driver may switch to a
+# mode the monitor / BMC KVM rejects ("out of range"). A cmdline.txt in the payload replaces it.
+DEFAULT_CMDLINE = "nomodeset"
 ROOTFS_SUFFIXES = (".cpio.gz", ".gz.cpio", ".tar.gz", ".tgz") + SQUASH_SUFFIXES
 
 # (substring of a backend "==> " line, progress %, label) in the order the backend prints them
@@ -516,8 +520,7 @@ def build_command(backend, opts, dry_run):
         cmd += ["--esp-size", opts["esp_size"]]
     if opts.get("serial"):
         cmd += ["--serial", opts["serial"]]
-    if opts.get("cmdline"):
-        cmd += ["--cmdline", opts["cmdline"]]
+    cmd += ["--cmdline", opts.get("cmdline") or ""]       # always sent: an empty value must beat the backend default
     if dry_run:
         cmd.append("--dry-run")
     if os.geteuid() != 0:

@@ -252,11 +252,11 @@ def wizard():
     mode = "ram" if m == 0 else "disk"
     boot_name = ask("Boot entry name", "ubuntu")
     opts = {"device": disk.path, "mode": mode, "boot_name": boot_name, "rootfs": rootfs_path,
-            "kernel": kernel_path, "arch": "auto", "esp_size": "", "serial": "auto", "cmdline": ""}
+            "kernel": kernel_path, "arch": "auto", "esp_size": "", "serial": "auto", "cmdline": core.DEFAULT_CMDLINE}
     if ask("Advanced options (ESP size, serial, extra kernel args)? y/N", "n").lower() == "y":
         opts["esp_size"] = ask("ESP size (empty = auto, e.g. 8GiB)", "")
         opts["serial"] = ask("Serial console (auto / none / ttyS0,115200)", "auto")
-        opts["cmdline"] = ask("Extra kernel arguments", "")
+        opts["cmdline"] = ask("Extra kernel arguments", core.DEFAULT_CMDLINE)
     err = core.validate(opts)
     if err:
         out("Cannot continue: %s" % err)
@@ -322,7 +322,7 @@ def auto_flash(cfg):
     mode = cfg.get("mode") or core.guess_mode(rootfs_path, kernel_path)
     opts = {"device": dev, "mode": mode, "boot_name": cfg.get("boot_name", "ubuntu"), "rootfs": rootfs_path,
             "kernel": kernel_path, "arch": "auto", "esp_size": cfg.get("esp_size", ""),
-            "serial": cfg.get("serial", "auto"), "cmdline": "",
+            "serial": cfg.get("serial", "auto"), "cmdline": core.DEFAULT_CMDLINE,
             "initrd": ""}
     if rootfs_path.endswith(core.SQUASH_SUFFIXES):
         inits = core.scan_payload(core.mount_payload_partitions(), initrds=True)[2]
