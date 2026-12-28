@@ -362,7 +362,7 @@ dialog::backdrop{background:rgba(0,0,0,.55)}.parts{white-space:pre;font:12.5px u
   <div class="grid" style="margin-top:8px"><span>Target arch</span><select id="arch"><option value="auto">Auto (from kernel)</option><option value="x86_64">x86_64</option><option value="arm64">arm64</option></select>
   <span>ESP size</span><input type="text" id="esp" placeholder="empty = auto (disk 1GiB / RAM 8GiB)">
   <span>Serial console</span><input type="text" id="serial" value="auto" placeholder="auto / none / ttyS0,115200">
-  <span>Kernel args</span><input type="text" id="cmdline" value="nomodeset" placeholder="Extra kernel args"></div></details>
+  <span>Kernel args</span><input type="text" id="cmdline" placeholder="Extra kernel args"></div></details>
 </section>
 
 <section><h2>4. Progress</h2>

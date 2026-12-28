@@ -108,9 +108,11 @@ CONFIG = {
     # "none", or "PORT,BAUD" such as "ttyS1,115200"
     "SERIAL": "auto",
 
-    # Extra kernel command line arguments (nomodeset: against an 'out of range' screen once the kernel's
-    # display driver switches mode; pass --cmdline "" to boot without it)
-    "EXTRA_CMDLINE": "nomodeset",
+    # Extra kernel command line arguments
+    "EXTRA_CMDLINE": "",
+    # Always add nomodeset (like console=): without it the kernel's display driver may switch to a mode the
+    # monitor / BMC KVM rejects ("out of range"). Skipped when the extra arguments contain nomodeset or video=.
+    "NOMODESET": True,
 
     # True = print every step, write nothing
     "DRY_RUN": False,
@@ -496,6 +498,9 @@ class Flasher:
         if serial and not self.serial_baud.isdigit():
             die("SERIAL must be PORT,BAUD (e.g. ttyS0,115200): %s" % serial)
         self.console_args = "console=tty1" + (" console=%sn8" % serial if serial else "")
+        extra = (self.extra_cmdline or "").split()
+        if self.cfg.get("NOMODESET", True) and "nomodeset" not in extra and not any(t.startswith("video=") for t in extra):
+            self.console_args += " nomodeset"
 
     def learn_arch(self, detected, source):
         """Reconcile a detected architecture with the current one."""
@@ -1699,6 +1704,8 @@ def parse_args(argv):
     p.add_argument("--initrd", default=CONFIG["INITRD"], help="initrd (required for ram + squashfs; disk-mode fallback only)")
     p.add_argument("--serial", default=CONFIG["SERIAL"], help="auto | none | PORT,BAUD")
     p.add_argument("--cmdline", default=CONFIG["EXTRA_CMDLINE"], help="extra kernel arguments")
+    p.add_argument("--no-nomodeset", action="store_true",
+                   help="do not add nomodeset (it avoids an 'out of range' screen once the kernel starts)")
     p.add_argument("--dry-run", action="store_true", default=CONFIG["DRY_RUN"], help="print steps, touch nothing")
     p.add_argument("--yes", action="store_true", help="accepted for compatibility (the script never prompts)")
     return p.parse_args(argv)
@@ -1711,7 +1718,7 @@ def main(argv=None):
         "DEVICE": a.device, "BOOT_NAME": a.boot_name, "ARCH": a.arch, "MODE": a.mode,
         "ESP_SIZE": a.esp_size, "SEARCH_DIR": a.search_dir, "ROOTFS": a.rootfs,
         "KERNEL": a.kernel, "INITRD": a.initrd, "LIVE_STYLE": a.live_style, "SERIAL": a.serial,
-        "EXTRA_CMDLINE": a.cmdline, "DRY_RUN": a.dry_run,
+        "EXTRA_CMDLINE": a.cmdline, "NOMODESET": not a.no_nomodeset, "DRY_RUN": a.dry_run,
     })
     # unattended: nothing may ever read the terminal
     try:

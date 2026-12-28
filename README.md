@@ -160,13 +160,13 @@ Keys: `UP`/`DOWN` (or `j`/`k`) move, `SPACE` ticks, `ENTER` goes on or edits a f
 
 ### Default kernel arguments
 
-The Options step starts with the arguments from `payload/<rootfs folder>/cmdline.txt`, or `payload/cmdline.txt` when that does not exist, or `nomodeset` when neither exists. You can also set them while packing with `--default-cmdline "loglevel=4 pci=realloc"`. The operator can edit them at flash time.
+The Options step starts with the arguments from `payload/<rootfs folder>/cmdline.txt`, or `payload/cmdline.txt` when that does not exist. You can also set them while packing with `--default-cmdline "loglevel=4 pci=realloc"`. The operator can edit them at flash time.
 
-The backend always adds its own part, shown in the preview and not removable so the result still boots: for RAM mode `rw init_on_alloc=0 rdinit=/init`, and `console=tty1 console=<serial port>`. The serial port defaults to `ttyS0,115200` on x86_64 and `ttyAMA0,115200` on arm64; change it in the Serial console field.
+The backend always adds its own part, shown in the preview and not removable so the result still boots: for RAM mode `rw init_on_alloc=0 rdinit=/init`, and `console=tty1 console=<serial port> nomodeset`. The serial port defaults to `ttyS0,115200` on x86_64 and `ttyAMA0,115200` on arm64; change it in the Serial console field.
 
 ### Screen "out of range" after the kernel starts
 
-If GRUB and the kernel's EFI stub still show and then the monitor (or the BMC KVM) says "out of range", the kernel's display driver switched to a mode the screen rejects. The initial value of the extra kernel arguments is therefore `nomodeset` (it ends up in `/proc/cmdline`), which keeps the framebuffer mode the firmware already uses. It is only an initial value: edit or clear it in the Options step, the browser UI or the numbered menu (the unattended mode uses it too), or replace it with a `cmdline.txt` in the payload. For the backend alone, `--cmdline ""` boots without it. `nomodeset` disables the kernel graphics drivers (no GPU-accelerated desktop); a text console and a server workload are not affected.
+If GRUB and the kernel's EFI stub still show and then the monitor (or the BMC KVM) says "out of range", the kernel's display driver switched to a mode the screen rejects. The backend therefore always adds `nomodeset` to the kernel line, next to `console=` (it ends up in `/proc/cmdline`), which keeps the framebuffer mode the firmware already uses. It is shown in the command line preview but is not in the editable "Extra kernel args" field, which stays empty. It is skipped when your extra arguments already contain `nomodeset` or `video=`, and the backend alone accepts `--no-nomodeset`. `nomodeset` disables the kernel graphics drivers (no GPU-accelerated desktop); a text console and a server workload are not affected.
 
 ### Boot from a chosen NVMe / USB disk (forced reboot)
 

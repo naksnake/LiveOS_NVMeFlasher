@@ -53,7 +53,7 @@ def apt_packages(missing):
 
 
 def read_default_cmdline(rootfs_path):
-    """cmdline.txt next to the rootfs, else in the payload root, else core.DEFAULT_CMDLINE."""
+    """cmdline.txt next to the rootfs, else in the payload root; empty string when none."""
     cands = []
     if rootfs_path:
         cands.append(os.path.join(os.path.dirname(rootfs_path), "cmdline.txt"))
@@ -65,7 +65,7 @@ def read_default_cmdline(rootfs_path):
             return " ".join(open(c).read().split())
         except OSError:
             continue
-    return core.DEFAULT_CMDLINE
+    return ""
 
 
 def console_args(serial, arch):
@@ -80,6 +80,8 @@ def console_args(serial, arch):
 
 def preview_cmdline(mode, serial, extra, arch, squash=False):
     cons = console_args(serial, arch)
+    if "nomodeset" not in (extra or "").split() and not any(t.startswith("video=") for t in (extra or "").split()):
+        cons += " nomodeset"                    # added by the backend, not part of the editable field
     if mode == "ram" and squash:
         return ("boot=casper|live|dracut + toram (auto-detected from the initrd) %s %s" % (cons, extra)).strip()
     if mode == "ram":
@@ -560,7 +562,7 @@ class UI:
             hints = {"mode": "SPACE switches mode (cpio.gz = RAM / Disk, tar.gz = Disk, squashfs = Disk / RAM).",
                      "name": "Name of the boot entry (letters, digits, - and _).",
                      "serial": "auto | none | ttyS0,115200 | ttyAMA0,115200   (serial / SOL console)",
-                     "extra": "Added to the kernel command line (default: cmdline.txt in the payload, else nomodeset).",
+                     "extra": "Added to the kernel command line (default: cmdline.txt in the payload).",
                      "esp": "Blank = automatic. Example: 8GiB.", "next": ""}
             self.put(y + 10, 3, hints[fields[cur]], self.A_DIM)
             prev = preview_cmdline(st.mode, st.serial, st.extra, self.karch(), st.rootfs_path.endswith(core.SQUASH_SUFFIXES))
